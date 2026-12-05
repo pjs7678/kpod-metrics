@@ -39,11 +39,12 @@ def test_every_signal_renders_structurally_valid_promql(name, labels):
 def test_metric_names_use_prometheus_exposition_names():
     # Verified against Micrometer PrometheusMeterRegistry: seconds-unit summaries get _seconds, counters _total.
     q = SIGNALS["http_latency"].promql(Labels(), selector(Labels()), "5m")
-    assert "kpod_http_request_duration_seconds_sum" in q and "kpod_http_request_duration_seconds_count" in q
+    assert "kpod_http_request_duration_seconds_bucket" in q
     assert "kpod_cpu_runqueue_latency_seconds_sum" in SIGNALS["runqueue_wait"].template
-    # Quantiles only over the four kernel histograms; protocol latencies are summaries without buckets.
+    # Quantiles only over metrics exported as log2 histograms (kernel + L7 request latency).
     bucketed = {n for n, s in SIGNALS.items() if "_bucket" in s.template}
-    assert bucketed == {"runqueue_p99", "tcp_rtt_p99", "disk_io_p99"}
+    l7 = {f"{p}_latency" for p in ("http", "redis", "mysql", "kafka", "mongo")}
+    assert bucketed == {"runqueue_p99", "tcp_rtt_p99", "disk_io_p99"} | l7
     for n in bucketed:
         assert "sum by (" in SIGNALS[n].template and ", le)" in SIGNALS[n].template
 

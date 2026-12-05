@@ -250,7 +250,9 @@ static __always_inline void update_hist(void *map, void *key, __u64 val_ns)
         hist = bpf_map_lookup_elem(map, key);
         if (!hist) return;
     }
-    __u32 slot = log2l(val_ns);
+    /* Bucket on ns >> HIST_SLOT_SHIFT like the kernel histograms (see HistUnits.kt): on raw ns the
+       last slot clamped at 2^26 ns = 67 ms, so every slower request landed in one bucket. */
+    __u32 slot = log2l(val_ns >> ${HIST_SLOT_SHIFT});
     if (slot >= MAX_SLOTS) slot = MAX_SLOTS - 1;
     __sync_fetch_and_add(&hist->slots[slot], 1);
     __sync_fetch_and_add(&hist->count, 1);

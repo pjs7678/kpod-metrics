@@ -317,8 +317,9 @@ class BpfAutoConfiguration(private val props: MetricsProperties) {
         resolver: CgroupResolver,
         registry: MeterRegistry,
         config: ResolvedConfig,
-        podIpResolver: PodIpResolver
-    ) = HttpCollector(bridge, manager, resolver, registry, config, props.nodeName, podIpResolver)
+        podIpResolver: PodIpResolver,
+        histograms: Log2Histograms
+    ) = HttpCollector(bridge, manager, resolver, registry, config, props.nodeName, podIpResolver, histograms)
 
     @Bean
     @ConditionalOnProperty("kpod.bpf.enabled", havingValue = "true", matchIfMissing = true)
@@ -327,8 +328,9 @@ class BpfAutoConfiguration(private val props: MetricsProperties) {
         manager: BpfProgramManager,
         resolver: CgroupResolver,
         registry: MeterRegistry,
-        config: ResolvedConfig
-    ) = RedisCollector(bridge, manager, resolver, registry, config, props.nodeName)
+        config: ResolvedConfig,
+        histograms: Log2Histograms
+    ) = RedisCollector(bridge, manager, resolver, registry, config, props.nodeName, histograms = histograms)
 
     @Bean
     @ConditionalOnProperty("kpod.bpf.enabled", havingValue = "true", matchIfMissing = true)
@@ -337,8 +339,9 @@ class BpfAutoConfiguration(private val props: MetricsProperties) {
         manager: BpfProgramManager,
         resolver: CgroupResolver,
         registry: MeterRegistry,
-        config: ResolvedConfig
-    ) = MysqlCollector(bridge, manager, resolver, registry, config, props.nodeName)
+        config: ResolvedConfig,
+        histograms: Log2Histograms
+    ) = MysqlCollector(bridge, manager, resolver, registry, config, props.nodeName, histograms = histograms)
 
     @Bean
     @ConditionalOnProperty("kpod.bpf.enabled", havingValue = "true", matchIfMissing = true)
@@ -347,8 +350,9 @@ class BpfAutoConfiguration(private val props: MetricsProperties) {
         manager: BpfProgramManager,
         resolver: CgroupResolver,
         registry: MeterRegistry,
-        config: ResolvedConfig
-    ) = KafkaCollector(bridge, manager, resolver, registry, config, props.nodeName)
+        config: ResolvedConfig,
+        histograms: Log2Histograms
+    ) = KafkaCollector(bridge, manager, resolver, registry, config, props.nodeName, histograms = histograms)
 
     @Bean
     @ConditionalOnProperty("kpod.bpf.enabled", havingValue = "true", matchIfMissing = true)
@@ -357,8 +361,9 @@ class BpfAutoConfiguration(private val props: MetricsProperties) {
         manager: BpfProgramManager,
         resolver: CgroupResolver,
         registry: MeterRegistry,
-        config: ResolvedConfig
-    ) = MongoCollector(bridge, manager, resolver, registry, config, props.nodeName)
+        config: ResolvedConfig,
+        histograms: Log2Histograms
+    ) = MongoCollector(bridge, manager, resolver, registry, config, props.nodeName, histograms = histograms)
 
     @Bean
     fun podProvider(podWatcher: PodWatcher): PodProvider {

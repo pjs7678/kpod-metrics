@@ -122,6 +122,18 @@ class Log2Histograms(private val otlpRegistry: MeterRegistry? = null) : MultiCol
         return true
     }
 
+    /**
+     * Add one raw `struct hist_value` (u64 slots[27], u64 count, u64 sum_ns; little endian) as
+     * drained from a BPF map. For programs without a generated map reader (the L7 programs).
+     */
+    fun observeHistValue(spec: Spec, tags: Tags, value: ByteArray): Boolean {
+        if (value.size < HIST_VALUE_SIZE) return false
+        val buf = java.nio.ByteBuffer.wrap(value).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val slots = LongArray(SLOTS) { buf.long }
+        buf.long // count: _count is derived from the slots (see observe)
+        return observe(spec, tags, slots, buf.long)
+    }
+
     fun removePod(podName: String, namespace: String) {
         for ((spec, perSpec) in series) {
             val stale = perSpec.keys.filter { tags ->
@@ -168,6 +180,8 @@ class Log2Histograms(private val otlpRegistry: MeterRegistry? = null) : MultiCol
 
     companion object {
         const val SLOTS = 27
+        /** sizeof(struct hist_value): slots + count + sum_ns. */
+        const val HIST_VALUE_SIZE = (SLOTS + 2) * 8
         /** Slots are computed on `ns >> SLOT_SHIFT`. Must equal HIST_SLOT_SHIFT in the BPF generator. */
         const val SLOT_SHIFT = 10
         /** The last slot (26) is a clamp for >= 2^36 ns; slot 25 is the last with a real edge. */
@@ -219,5 +233,17 @@ class Log2Histograms(private val otlpRegistry: MeterRegistry? = null) : MultiCol
             "kpod_disk_io_latency_seconds", "Block I/O latency per request, issue to completion (eBPF)",
             firstSlot = 3, lastSlot = 24, otlpName = "kpod.disk.io.latency" // 16 µs .. 34 s
         )
+        // L7 request latency, request sent/received to response, per (method|command, direction).
+        // 4 µs .. 17 s at x4 resolution: 12 finite edges. One shape for all protocols so the
+        // same PromQL/recording rules work across them.
+        private fun l7(proto: String, what: String) = Spec(
+            "kpod_${proto}_request_duration_seconds", "$what request latency, request to response (eBPF)",
+            firstSlot = 1, stride = 2, lastSlot = 23, otlpName = "kpod.$proto.request.duration"
+        )
+        val HTTP = l7("http", "HTTP")
+        val REDIS = l7("redis", "Redis")
+        val MYSQL = l7("mysql", "MySQL")
+        val KAFKA = l7("kafka", "Kafka")
+        val MONGO = l7("mongo", "MongoDB")
     }
 }

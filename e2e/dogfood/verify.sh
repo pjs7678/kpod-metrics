@@ -96,6 +96,17 @@ for side in redis-client "redis-[0-9a-f]+-"; do
   check "$side: every LPUSH answered -WRONGTYPE ($wt of $lp)" '[ "$lp" != 0 ] && gt "$(python3 -c "print($wt/$lp)")" 0.9'
 done
 
+echo "== L7 latency histograms (were one per-cycle mean: _count = cycles, no buckets, 67 ms clamp)"
+sumv() { awk -v pat="$1" '$0 ~ pat {s+=$NF} END {print s+0}' "$SCRAPE"; }
+rq=$(sumv '^kpod_redis_requests_total\{.*command="GET".*pod="redis-client')
+rc=$(sumv '^kpod_redis_request_duration_seconds_count\{.*command="GET".*pod="redis-client')
+check "redis GET duration _count counts requests ($rc of $rq)" '[ "$rq" != 0 ] && gt "$(python3 -c "print($rc/$rq)")" 0.8'
+hc=$(sumv '^kpod_http_request_duration_seconds_count\{.*pod="client-')
+h67=$(sumv '^kpod_http_request_duration_seconds_bucket\{.*pod="client-.*le="0.067108864"')
+h268=$(sumv '^kpod_http_request_duration_seconds_bucket\{.*pod="client-.*le="0.268435456"')
+check "HTTP client (150 ms path): <10% at or below the old 67 ms clamp ($h67 of $hc)" '[ "$hc" != 0 ] && lt "$(python3 -c "print($h67/$hc)")" 0.1'
+check "HTTP client: >90% within 268 ms ($h268 of $hc)" '[ "$hc" != 0 ] && gt "$(python3 -c "print($h268/$hc)")" 0.9'
+
 echo "== cgroup signals"
 t=$(awk '/^kpod_cpu_throttled_periods_total\{.*pod="cpu-throttled/ {print $NF; exit}' "$SCRAPE")
 a=$(awk '/^kpod_cpu_periods_total\{.*pod="cpu-throttled/ {print $NF; exit}' "$SCRAPE")

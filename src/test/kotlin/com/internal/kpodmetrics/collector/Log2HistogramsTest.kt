@@ -148,4 +148,34 @@ class Log2HistogramsTest {
         h.removePod("p", "ns")
         assertNull(otlp.find("kpod.cpu.runqueue.latency").functionTimer())
     }
+
+    @Test
+    fun `L7 request latency is one histogram per request, not one sample per cycle`() {
+        // Dogfood regression: collectors recorded mean(sum/count) once per cycle, so _count was
+        // collection cycles (1 next to 49 Redis requests) and the slots were discarded.
+        // Raw struct hist_value: slots[27], count, sum_ns. 40 requests at ~30 us, 9 at ~1.5 ms.
+        val raw = java.nio.ByteBuffer.allocate(Log2Histograms.HIST_VALUE_SIZE).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val s = slots(4 to 40L, 10 to 9L)   // slot 4 = [32 us, 65 us), slot 10 = [1.05 ms, 2.1 ms)
+        s.forEach { raw.putLong(it) }
+        raw.putLong(49).putLong(40 * 30_000L + 9 * 1_500_000L)
+        assertTrue(hist.observeHistValue(Log2Histograms.REDIS, tags, raw.array()))
+
+        val text = prom.scrape()
+        assertTrue(text.contains("kpod_redis_request_duration_seconds_count{"), text)
+        assertEquals(49.0, text.lines().first { it.startsWith("kpod_redis_request_duration_seconds_count{") }.substringAfterLast(' ').toDouble())
+        val b = buckets(text, "kpod_redis_request_duration_seconds")
+        // x4 edges from 4 us: slot 4's edge (2^15 ns) isn't an edge, so it lands in the 2^16 ns bucket
+        assertEquals(40.0, b.first { it.first == Math.scalb(1.0, 16) / 1e9 }.second)
+        assertEquals(49.0, b.last().second)
+        assertFalse(hist.observeHistValue(Log2Histograms.REDIS, tags, ByteArray(8)), "short read rejected")
+    }
+
+    @Test
+    fun `all L7 protocols share one bucket layout from 4 us to 17 s`() {
+        for (spec in listOf(Log2Histograms.HTTP, Log2Histograms.REDIS, Log2Histograms.MYSQL, Log2Histograms.KAFKA, Log2Histograms.MONGO)) {
+            assertEquals(Math.scalb(1.0, 12) / 1e9, spec.upperBounds.first(), "$spec")
+            assertEquals(Math.scalb(1.0, 34) / 1e9, spec.upperBounds[spec.upperBounds.size - 2], "$spec")
+            assertEquals(13, spec.upperBounds.size, "$spec: 12 finite edges + Inf")
+        }
+    }
 }

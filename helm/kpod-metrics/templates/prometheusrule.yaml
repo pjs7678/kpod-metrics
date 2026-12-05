@@ -52,6 +52,15 @@ spec:
         - record: kpod:disk_io_latency:p99
           expr: histogram_quantile(0.99, sum by (le, pod, namespace, node) (rate(kpod_disk_io_latency_seconds_bucket[5m])))
 
+        {{- /* L7 request latency: per-request log2 histograms, x4 buckets (4 us .. 17 s). */}}
+        {{- range $proto := list "http" "redis" "mysql" "kafka" "mongo" }}
+        {{- range $q := list "50" "90" "99" }}
+
+        - record: kpod:{{ $proto }}_request_latency:p{{ $q }}
+          expr: histogram_quantile(0.{{ $q }}, sum by (le, pod, namespace, node, direction) (rate(kpod_{{ $proto }}_request_duration_seconds_bucket[5m])))
+        {{- end }}
+        {{- end }}
+
         - record: kpod:tcp_retransmit_rate:5m
           expr: sum by (pod, namespace, node) (rate(kpod_net_tcp_retransmits_total[5m]))
 
