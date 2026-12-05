@@ -19,6 +19,8 @@ JNIEXPORT jint JNICALL Java_com_internal_kpodmetrics_bpf_BpfBridge_nativeGetMapF
     JNIEnv *env, jobject self, jlong objPtr, jstring mapName);
 JNIEXPORT jbyteArray JNICALL Java_com_internal_kpodmetrics_bpf_BpfBridge_nativeMapLookup(
     JNIEnv *env, jobject self, jint mapFd, jbyteArray key, jint valueSize);
+JNIEXPORT jobjectArray JNICALL Java_com_internal_kpodmetrics_bpf_BpfBridge_nativeMapUsage(
+    JNIEnv *env, jobject self, jlong objPtr);
 JNIEXPORT jbyteArray JNICALL Java_com_internal_kpodmetrics_bpf_BpfBridge_nativeMapGetNextKey(
     JNIEnv *env, jobject self, jint mapFd, jbyteArray key, jint keySize);
 JNIEXPORT void JNICALL Java_com_internal_kpodmetrics_bpf_BpfBridge_nativeMapDelete(

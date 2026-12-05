@@ -72,12 +72,6 @@ private val MYSQL_PREAMBLE = """
 
 $COMMON_PREAMBLE
 
-DEFINE_STATS_MAP(mysql_ports)
-DEFINE_STATS_MAP(mysql_events)
-DEFINE_STATS_MAP(mysql_latency)
-DEFINE_STATS_MAP(mysql_inflight)
-DEFINE_STATS_MAP(mysql_errors)
-DEFINE_STATS_MAP(mysql_rcv_stash)
 
 /* MySQL command types (from mysql_com.h) */
 #define COM_QUERY          0x03
@@ -122,9 +116,21 @@ static __always_inline __u8 detect_mysql_command(const __u8 *buf, __u32 len)
 
 static __always_inline __u8 detect_stmt_type(const __u8 *buf, __u32 len)
 {
-    /* SQL starts at offset 5. Match first keyword. */
+    /* SQL starts at offset 5 (4-byte packet header + COM_QUERY byte). Match first keyword. */
     if (len < 11) return STMT_UNKNOWN;
     __u32 off = 5;
+    /* CLIENT_QUERY_ATTRIBUTES (negotiated by default since MySQL 8.0.23 clients) prefixes the SQL
+       with lenenc parameter_count and parameter_set_count: 0x00 0x01 when there are no
+       attributes. SQL text never starts with NUL, so this is unambiguous. Without the skip every
+       statement from a modern client was classified OTHER. With attributes present the values
+       follow, of variable size: leave those as OTHER rather than guess. */
+    if (buf[5] == 0x00) {
+        if (buf[6] != 0x01) return STMT_OTHER;
+        off = 7;
+    }
+    /* Optimization barrier: with off in {5, 7} and buf 8-aligned on the stack, clang turned
+       buf + off into buf | off, which the verifier rejects ("bitwise operator |= on pointer"). */
+    asm volatile("" : "+r"(off));
     /* Skip leading whitespace */
     #pragma unroll
     for (int i = 0; i < 4; i++) {
@@ -175,6 +181,19 @@ static __always_inline __u8 detect_mysql_response(const __u8 *buf, __u32 len)
     __u32 pkt_len = buf[0] | (buf[1] << 8) | (buf[2] << 16);
     if (pkt_len == 0 || pkt_len > 0xFFFFFF) return 0;
     return buf[4];
+}
+
+/*
+ * First packet of the server's reply to a command: sequence id 1, whatever its first byte (OK
+ * 0x00, ERR 0xFF, EOF 0xFE, LOCAL INFILE 0xFB, or a result set's column count). Matching only
+ * OK/ERR/EOF missed every result set (SELECT ... rows): its in-flight entry stayed open and the
+ * next statement's OK was credited to it (dogfood: SELECT p50 ~200 ms, half the INSERTs unmatched).
+ */
+static __always_inline int is_mysql_reply_start(const __u8 *buf, __u32 len)
+{
+    if (len < 5) return 0;
+    __u32 pkt_len = buf[0] | (buf[1] << 8) | (buf[2] << 16);
+    return pkt_len != 0 && buf[3] == 1;
 }
 
 static __always_inline __u16 extract_mysql_error_code(const __u8 *buf, __u32 len)
@@ -348,6 +367,7 @@ val mysqlProgram = ebpf("mysql") {
     val mysqlInflight by lruHashMap(MysqlInflightKey, MysqlInflightVal, maxEntries = 8192)
     val mysqlErrors by lruHashMap(MysqlErrKey, CounterValue, maxEntries = 10240)
     val mysqlRcvStash by lruHashMap(PidTgidKey, MysqlRecvStash, maxEntries = 10240)
+    val mysqlHdrStash by lruHashMap(SockPtrKey, L7HdrStash, maxEntries = 8192)
     val tracingConfig by array(TracingConfig, maxEntries = 1)
     val spanEvents by ringBuf(maxEntries = 262144) // 256KB
 
@@ -401,13 +421,13 @@ val mysqlProgram = ebpf("mysql") {
             .stmt_type = stmt_type,
             .direction = direction,
         };
-        bpf_map_update_elem(&mysql_inflight, &inf_key, &inf_val, BPF_NOEXIST);
+        bpf_map_update_elem(&mysql_inflight, &inf_key, &inf_val, BPF_ANY); /* one command at a time per connection: latest wins */
         return 0;
     }
 
     /* Check if this is a MySQL response (server reply) */
     __u8 resp = detect_mysql_response(buf, to_read);
-    if (resp == MYSQL_OK || resp == MYSQL_ERR || resp == MYSQL_EOF) {
+    if (is_mysql_reply_start(buf, to_read)) {
         struct mysql_inflight_val *inf = bpf_map_lookup_elem(&mysql_inflight, &inf_key);
         if (!inf) return 0;
 
@@ -478,7 +498,11 @@ val mysqlProgram = ebpf("mysql") {
     // ── kretprobe/tcp_recvmsg ────────────────────────────────────────
     kretprobe("tcp_recvmsg") {
         declareVar("_mysql_recv_exit", raw("""({
-    long ret = (long)PT_REGS_RC(ctx);
+    /* tcp_recvmsg returns int. The upper half of the 64-bit return register is not sign-extended
+       (arm64 and x86-64 both zero it on a 32-bit write), so (long) turned -EAGAIN into
+       +4294967285: every failed recv parsed stale bytes left in the user buffer, e.g. mysqld's
+       last response header, or a keep-alive server's previous request counted again. */
+    int ret = (int)PT_REGS_RC(ctx);
 
     /* Consume the stash before any early return, or a later recv by this thread on a
        non-Mysql socket (no stash written) would pick up this stale one. */
@@ -492,18 +516,45 @@ val mysqlProgram = ebpf("mysql") {
     __u64 sock_cookie = stash->sock_cookie;
     struct sock *sk = (struct sock *)stash->sock_ptr;
     bpf_map_delete_elem(&mysql_rcv_stash, &sk_key);
-    if (ret < 5 || !iov_base || !sk) return 0;
+    if (ret <= 0 || !iov_base || !sk) return 0;
 
     __u8 buf[MAX_PAYLOAD];
     __builtin_memset(buf, 0, sizeof(buf));
-    __u32 to_read = (__u32)ret;
-    if (to_read > iov_len) to_read = (__u32)iov_len; /* data beyond the first segment is elsewhere */
-    /* Clamp to MAX_PAYLOAD - 1, not MAX_PAYLOAD: the mask below is the verifier's bound, and
-       MAX_PAYLOAD & (MAX_PAYLOAD - 1) == 0, so every payload >= MAX_PAYLOAD (e.g. any real HTTP
-       response header) used to be read as 0 bytes and never parsed. */
-    if (to_read > MAX_PAYLOAD - 1) to_read = MAX_PAYLOAD - 1;
-    to_read &= (MAX_PAYLOAD - 1);  /* provable bound for older verifiers */
-    if (bpf_probe_read_user(buf, to_read, iov_base) < 0) return 0;
+    __u32 avail = (__u32)ret;
+    if (avail > iov_len) avail = (__u32)iov_len; /* data beyond the first segment is elsewhere */
+    __u32 to_read;
+
+    /* Header reassembly (L7_HDR_REASSEMBLY): this peer reads the 4-byte message header in its own
+       recv and the body in the next one (mysqld: NET_HEADER_SIZE). Parsed one recv at a time, the header alone
+       is too short and the body has no header, so these messages were never seen (no server-side
+       metrics at all) or parsed misaligned. Keep the header per socket and prepend it. */
+    struct sock_ptr_key hk = { .sock_ptr = (__u64)sk };
+    struct l7_hdr_stash *hs = bpf_map_lookup_elem(&mysql_hdr_stash, &hk);
+    if (hs) {
+        __builtin_memcpy(buf, hs->hdr, 4);
+        bpf_map_delete_elem(&mysql_hdr_stash, &hk);
+        __u32 body = avail;
+        if (body > 31) body = 31;
+        body &= 31;  /* provable bound: 4 + 31 < MAX_PAYLOAD */
+        if (body == 0) return 0;
+        if (bpf_probe_read_user(buf + 4, body, iov_base) < 0) return 0;
+        to_read = 4 + body;
+    } else {
+        if (avail == 4) {
+            struct l7_hdr_stash h = {};
+            if (bpf_probe_read_user(h.hdr, 4, iov_base) < 0) return 0;
+            bpf_map_update_elem(&mysql_hdr_stash, &hk, &h, BPF_ANY);
+            return 0;
+        }
+        if (avail < 5) return 0;
+        to_read = avail;
+        /* Clamp to MAX_PAYLOAD - 1, not MAX_PAYLOAD: the mask below is the verifier's bound, and
+           MAX_PAYLOAD & (MAX_PAYLOAD - 1) == 0, so every payload >= MAX_PAYLOAD was read as 0 bytes. */
+        if (to_read > MAX_PAYLOAD - 1) to_read = MAX_PAYLOAD - 1;
+        to_read &= (MAX_PAYLOAD - 1);  /* provable bound for older verifiers */
+        if (bpf_probe_read_user(buf, to_read, iov_base) < 0) return 0;
+    }
+    if (to_read < 5) return 0;
 
     struct mysql_inflight_key inf_key = {
         .cgroup_id = cgroup_id,
@@ -530,13 +581,13 @@ val mysqlProgram = ebpf("mysql") {
             .stmt_type = stmt_type,
             .direction = direction,
         };
-        bpf_map_update_elem(&mysql_inflight, &inf_key, &inf_val, BPF_NOEXIST);
+        bpf_map_update_elem(&mysql_inflight, &inf_key, &inf_val, BPF_ANY); /* one command at a time per connection: latest wins */
         return 0;
     }
 
     /* Check for inbound MySQL response (we're the client) */
     __u8 resp = detect_mysql_response(buf, to_read);
-    if (resp == MYSQL_OK || resp == MYSQL_ERR || resp == MYSQL_EOF) {
+    if (is_mysql_reply_start(buf, to_read)) {
         struct mysql_inflight_val *inf = bpf_map_lookup_elem(&mysql_inflight, &inf_key);
         if (!inf) return 0;
 

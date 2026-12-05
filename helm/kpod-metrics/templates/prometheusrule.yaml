@@ -140,17 +140,8 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "BPF map {{`{{ $labels.map }}`}} near capacity"
-            description: "BPF map {{`{{ $labels.map }}`}} is above 80% utilization for 5 minutes."
-
-        - alert: KpodBpfMapUpdateErrors
-          expr: rate(kpod_bpf_map_update_errors_total[5m]) > 0
-          for: 5m
-          labels:
-            severity: critical
-          annotations:
-            summary: "BPF map update errors on {{`{{ $labels.map }}`}}"
-            description: "BPF map {{`{{ $labels.map }}`}} is experiencing update errors, metrics may be lost."
+            summary: "BPF map {{`{{ $labels.program }}`}}/{{`{{ $labels.map }}`}} near capacity"
+            description: "BPF map {{`{{ $labels.program }}`}}/{{`{{ $labels.map }}`}} on {{`{{ $labels.instance }}`}} is above 80% of max_entries for 5 minutes. The maps are LRU: at capacity the kernel evicts entries, losing events (drained maps) or attribution state (in-flight requests, socket owners)."
 
         - alert: KpodTargetDown
           expr: up{job=~".*kpod-metrics.*"} == 0

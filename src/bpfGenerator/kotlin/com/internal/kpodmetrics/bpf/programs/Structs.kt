@@ -16,6 +16,16 @@ object PidTgidKey : BpfStruct("pid_tgid_key") {
     val pidTgid by u64()
 }
 
+/** Socket pointer key, for per-connection state that must survive across recv calls. */
+object SockPtrKey : BpfStruct("sock_ptr_key") {
+    val sockPtr by u64()
+}
+
+/** Fixed-size L7 message header read by itself (see L7_HDR_REASSEMBLY doc in the programs). */
+object L7HdrStash : BpfStruct("l7_hdr_stash") {
+    val hdr by array(BpfScalar.U8, 16)
+}
+
 object HistKey : BpfStruct("hist_key") {
     val cgroupId by u64()
 }
@@ -30,31 +40,6 @@ val COMMON_PREAMBLE = """
 #define MAX_ENTRIES 10240
 #define MAX_SLOTS 27
 
-enum map_stat_idx {
-    MAP_STAT_ENTRIES = 0,
-    MAP_STAT_UPDATE_ERRORS = 1,
-    MAP_STAT_MAX = 2,
-};
-
-#define DEFINE_STATS_MAP(name) \
-struct { \
-    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY); \
-    __uint(max_entries, MAP_STAT_MAX); \
-    __type(key, __u32); \
-    __type(value, __s64); \
-} name##_stats SEC(".maps");
-
-#define STATS_INC(map, idx) do { \
-    __u32 _k = (idx); \
-    __s64 *_v = bpf_map_lookup_elem(&map, &_k); \
-    if (_v) __sync_fetch_and_add(_v, 1); \
-} while(0)
-
-#define STATS_DEC(map, idx) do { \
-    __u32 _k = (idx); \
-    __s64 *_v = bpf_map_lookup_elem(&map, &_k); \
-    if (_v) __sync_fetch_and_add(_v, -1); \
-} while(0)
 
 struct span_event {
     __u64 ts_ns;

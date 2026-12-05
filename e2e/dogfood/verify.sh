@@ -78,10 +78,12 @@ check "no peer series keyed by ephemeral server-side ports" \
   "! grep -E '^kpod_net_tcp_peer_connections_total\\{.*direction=\"server\"' \"$SCRAPE\" | grep -vq 'remote_port=\"0\"'"
 
 echo "== HTTP status codes (payload clamp read 0 bytes; recv re-read an advanced iterator)"
+started() { awk -v pod="$1" '$0 ~ "^kpod_http_requests_started_total\\{" && $0 ~ "pod=\""pod {s+=$NF} END {print s+0}' "$SCRAPE"; }
 http() { awk -v pod="$1" -v st="$2" '$0 ~ "^kpod_http_requests_total\\{" && $0 ~ "pod=\""pod && $0 ~ "status_code=\""st"\"" {s+=$NF} END {print s+0}' "$SCRAPE"; }
 for side in client web; do
-  req=$(http "$side" 0); ok=$(http "$side" 200); err=$(http "$side" 503)
+  req=$(started "$side"); ok=$(http "$side" 200); err=$(http "$side" 503)
   check "$side: every request matched to a response ($ok+$err of $req)" '[ "$req" != 0 ] && gt "$(python3 -c "print(($ok+$err)/$req)")" 0.9'
+  check "$side: request events not counted as responses" '! grep -qE "^kpod_http_requests_total\\{.*pod=\"$side.*status_code=\"0\"" "$SCRAPE"'
   check "$side: 503 share near the workload's 25% (got $err/$req)" 'gt "$(python3 -c "print($err/$req if $req else 0)")" 0.15 && lt "$(python3 -c "print($err/$req if $req else 1)")" 0.35'
 done
 
@@ -95,6 +97,48 @@ for side in redis-client "redis-[0-9a-f]+-"; do
   check "$side: GET (200-byte reply) and LPUSH commands seen ($get, $lp of $all)" '[ "$get" != 0 ] && [ "$lp" != 0 ]'
   check "$side: every LPUSH answered -WRONGTYPE ($wt of $lp)" '[ "$lp" != 0 ] && gt "$(python3 -c "print($wt/$lp)")" 0.9'
 done
+
+# sum of a metric for pods matching a prefix regex, optionally filtered by one more label regex
+psum() { awk -v pat="$1" -v pod="$2" -v extra="${3:-}" '$0 ~ "^"pat"\\{" && $0 ~ "pod=\""pod && (extra == "" || $0 ~ extra) {s+=$NF} END {print s+0}' "$SCRAPE"; }
+# client and server counts within 10% of each other (they straddle a scrape at different points)
+near() { [ "$1" != 0 ] && [ "$2" != 0 ] && lt "$(python3 -c "print(abs($1-$2)/max($1,$2))")" 0.1; }
+
+echo "== MySQL (header/body in separate reads; query attributes; multi-packet result sets)"
+for st in SELECT INSERT; do
+  c=$(psum kpod_mysql_requests_total mysql-client "stmt_type=\"$st\""); s=$(psum kpod_mysql_requests_total "mysql-[0-9a-f]+-" "stmt_type=\"$st\"")
+  check "MySQL $st seen on client and server alike ($c vs $s; server was 0, all OTHER)" 'near "$c" "$s"'
+done
+oth=$(psum kpod_mysql_requests_total mysql-client 'stmt_type="OTHER"'); all=$(psum kpod_mysql_requests_total mysql-client)
+check "MySQL: few statements classified OTHER ($oth of $all)" '[ "$all" != 0 ] && lt "$(python3 -c "print($oth/$all)")" 0.1'
+ic=$(psum kpod_mysql_request_duration_seconds_count mysql-client 'stmt_type="INSERT"'); ir=$(psum kpod_mysql_requests_total mysql-client 'stmt_type="INSERT"')
+check "MySQL INSERT latency _count matches INSERTs ($ic of $ir; result sets were unmatched)" 'near "$ic" "$ir"'
+for side in mysql-client "mysql-[0-9a-f]+-"; do
+  e=$(psum kpod_mysql_errors_total "$side" 'error_code="1146"'); a=$(psum kpod_mysql_requests_total "$side")
+  check "$side: ~1/4 of statements fail with 1146 ($e of $a)" '[ "$a" != 0 ] && gt "$(python3 -c "print($e/$a)")" 0.15 && lt "$(python3 -c "print($e/$a)")" 0.35'
+done
+
+echo "== MongoDB (16-byte header read first; every 3rd command unknown)"
+c=$(psum kpod_mongo_requests_total mongo-client); s=$(psum kpod_mongo_requests_total "mongo-[0-9a-f]+-")
+check "Mongo requests on client and server alike ($c vs $s; server was 0)" 'near "$c" "$s"'
+ce=$(psum kpod_mongo_errors_total mongo-client); se=$(psum kpod_mongo_errors_total "mongo-[0-9a-f]+-")
+check "Mongo command failures on both sides ($ce vs $se)" 'near "$ce" "$se"'
+
+echo "== Kafka (4-byte size read first; version-aware error offsets)"
+c=$(psum kpod_kafka_requests_total kafka-client 'api_key="Produce"'); s=$(psum kpod_kafka_requests_total "kafka-[0-9a-f]+-" 'api_key="Produce"')
+check "Kafka Produce on client and server alike ($c vs $s; server was 0)" 'near "$c" "$s"'
+ke=$(psum kpod_kafka_errors_total 'kafka'); ka=$(psum kpod_kafka_requests_total 'kafka')
+check "Kafka: no errors on a healthy broker ($ke of $ka; was 100%, error_code=28519)" '[ "$ka" != 0 ] && [ "$ke" = 0 ]'
+
+echo "== tcpdrop (softirq: was charged to whatever pod was on the CPU)"
+d=$(psum kpod_net_tcp_drops_total lossy)
+check "drops seen on the lossy pod ($d)" '[ "$d" != 0 ]'
+for p in cpu-hog cpu-throttled mem-pressure; do
+  check "no drops on network-idle $p (pod present)" 'has "pod=\"$p" && [ "$(psum kpod_net_tcp_drops_total "$p")" = 0 ]'
+done
+
+echo "== BPF map self-monitoring (the *_stats maps were never written: always 0)"
+check "net program map entries exported" "has '^kpod_bpf_map_entries\\{.*map=\"sock_owner\".*program=\"net\"'"
+check "capacity is the kernel's max_entries, not a constant" "[ \"\$(grep -E '^kpod_bpf_map_capacity\\{' \"\$SCRAPE\" | awk '{print \$NF}' | sort -u | wc -l)\" -gt 1 ]"
 
 echo "== L7 latency histograms (were one per-cycle mean: _count = cycles, no buckets, 67 ms clamp)"
 sumv() { awk -v pat="$1" '$0 ~ pat {s+=$NF} END {print s+0}' "$SCRAPE"; }

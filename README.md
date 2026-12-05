@@ -178,9 +178,8 @@ Cgroup counters (`kpod.disk.*`, `kpod.net.iface.*`, `kpod.cpu.*`, `kpod.pressure
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `kpod.bpf.map.entries` | Gauge | `map` | Current entry count in BPF map |
-| `kpod.bpf.map.capacity` | Gauge | `map` | Max entries per map (10240) |
-| `kpod.bpf.map.update.errors.total` | Counter | `map` | BPF map update failures |
+| `kpod.bpf.map.entries` | Gauge | `program`, `map` | Entries in each hash-type BPF map, counted from userspace before the cycle drains them (per-cycle peak) |
+| `kpod.bpf.map.capacity` | Gauge | `program`, `map` | The map's kernel `max_entries` |
 
 ## Profiles
 

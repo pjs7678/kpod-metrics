@@ -8,8 +8,6 @@ import io.mockk.*
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 class BpfMapStatsCollectorTest {
 
@@ -26,67 +24,47 @@ class BpfMapStatsCollectorTest {
         collector = BpfMapStatsCollector(bridge, programManager, registry)
     }
 
+    private fun gauge(name: String, program: String, map: String) =
+        registry.find(name).tags("program", program, "map", map).gauge()?.value()
+
     @Test
-    fun `collect reads stats from loaded programs`() {
-        every { programManager.isProgramLoaded("cpu_sched") } returns true
-        every { programManager.isProgramLoaded("net") } returns false
-        every { programManager.isProgramLoaded("syscall") } returns false
-
-        every { programManager.getMapFd("cpu_sched", "ctx_switches_stats") } returns 10
-        every { programManager.getMapFd("cpu_sched", "runq_latency_stats") } returns 11
-
-        // entries stat (index 0)
-        val entriesKey = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(0).array()
-        every { bridge.mapLookupPercpuSum(10, entriesKey, 8) } returns 150L
-        every { bridge.mapLookupPercpuSum(11, entriesKey, 8) } returns 200L
-
-        // update errors stat (index 1)
-        val errorsKey = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(1).array()
-        every { bridge.mapLookupPercpuSum(10, errorsKey, 8) } returns 3L
-        every { bridge.mapLookupPercpuSum(11, errorsKey, 8) } returns 0L
+    fun `exports counted entries and the kernel's real capacity per program and map`() {
+        every { programManager.getLoadedProgramNames() } returns setOf("net", "http")
+        every { programManager.getHandle("net") } returns 1L
+        every { programManager.getHandle("http") } returns 2L
+        every { bridge.mapUsage(1L) } returns listOf(
+            BpfBridge.MapUsage("sock_owner", 9, 32768, 30000),   // LRU state map near capacity
+            BpfBridge.MapUsage("rtt_hist", 9, 10240, 12),
+            BpfBridge.MapUsage("net.rodata", 2, 1, -1),          // array: no entry count
+        )
+        every { bridge.mapUsage(2L) } returns listOf(BpfBridge.MapUsage("http_inflight", 9, 8192, 5))
 
         collector.collect()
 
-        assertTrue(registry.meters.any { it.id.name == "kpod.bpf.map.entries" })
-        assertTrue(registry.meters.any { it.id.name == "kpod.bpf.map.capacity" })
-        assertTrue(registry.meters.any { it.id.name == "kpod.bpf.map.update.errors" })
+        assertEquals(30000.0, gauge("kpod.bpf.map.entries", "net", "sock_owner"))
+        assertEquals(32768.0, gauge("kpod.bpf.map.capacity", "net", "sock_owner"), "not the old hardcoded 10240")
+        assertEquals(8192.0, gauge("kpod.bpf.map.capacity", "http", "http_inflight"))
+        assertNull(gauge("kpod.bpf.map.entries", "net", "net.rodata"))
     }
 
     @Test
-    fun `collect skips programs that are not loaded`() {
-        every { programManager.isProgramLoaded(any()) } returns false
-
+    fun `gauges follow the current value across cycles`() {
+        every { programManager.getLoadedProgramNames() } returns setOf("net")
+        every { programManager.getHandle("net") } returns 1L
+        every { bridge.mapUsage(1L) } returnsMany listOf(
+            listOf(BpfBridge.MapUsage("rtt_hist", 9, 10240, 100)),
+            listOf(BpfBridge.MapUsage("rtt_hist", 9, 10240, 7)),
+        )
         collector.collect()
-
-        verify(exactly = 0) { programManager.getMapFd(any(), any()) }
-        assertTrue(registry.meters.isEmpty())
+        collector.collect()
+        assertEquals(7.0, gauge("kpod.bpf.map.entries", "net", "rtt_hist"))
     }
 
     @Test
-    fun `collect handles exception from individual map gracefully`() {
-        every { programManager.isProgramLoaded("cpu_sched") } returns true
-        every { programManager.isProgramLoaded("net") } returns true
-        every { programManager.isProgramLoaded("syscall") } returns false
-
-        every { programManager.getMapFd("cpu_sched", "ctx_switches_stats") } throws RuntimeException("map not found")
-        every { programManager.getMapFd("cpu_sched", "runq_latency_stats") } throws RuntimeException("map not found")
-
-        every { programManager.getMapFd("net", "tcp_stats_map_stats") } returns 20
-        every { programManager.getMapFd("net", "rtt_hist_stats") } returns 21
-
-        val entriesKey = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(0).array()
-        every { bridge.mapLookupPercpuSum(20, entriesKey, 8) } returns 50L
-        every { bridge.mapLookupPercpuSum(21, entriesKey, 8) } returns 30L
-
-        val errorsKey = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(1).array()
-        every { bridge.mapLookupPercpuSum(20, errorsKey, 8) } returns 0L
-        every { bridge.mapLookupPercpuSum(21, errorsKey, 8) } returns 0L
-
+    fun `an old native library without mapUsage does not fail the cycle`() {
+        every { programManager.getLoadedProgramNames() } returns setOf("net")
+        every { programManager.getHandle("net") } returns 1L
+        every { bridge.mapUsage(1L) } throws UnsatisfiedLinkError("nativeMapUsage")
         assertDoesNotThrow { collector.collect() }
-
-        // Net stats maps should still be collected despite cpu_sched failure
-        assertTrue(registry.meters.any {
-            it.id.name == "kpod.bpf.map.entries" && it.id.getTag("map") == "tcp_stats_map"
-        })
     }
 }

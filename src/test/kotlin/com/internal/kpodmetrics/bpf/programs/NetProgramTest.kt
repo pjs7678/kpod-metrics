@@ -91,13 +91,6 @@ class NetProgramTest {
         assertThat(c).contains("srtt")
     }
 
-    @Test
-    fun `preamble contains stats map definitions`() {
-        val c = netProgram.generateC()
-
-        assertThat(c).contains("DEFINE_STATS_MAP(tcp_stats_map)")
-        assertThat(c).contains("DEFINE_STATS_MAP(rtt_hist)")
-    }
 
     @Test
     fun `generated C has correct map and program counts`() {

@@ -26,10 +26,14 @@ e2e/dogfood/verify.sh
 | `mem-pressure` | ~100 MiB of a 128 MiB limit | memory, syscall (filter populated) |
 | `disk-writer` | 4 × O_DIRECT writers, in place | disk IO latency |
 | `web` / `client` | HTTP with 150 ms netem on client egress, 25% `/fail` → 503 | TCP RTT > 67 ms (old ceiling), peer RTT ≈ 150 ms, bounded peer cardinality, HTTP 200/503 matched on both sides |
+| `lossy` | curl to `web` with 10% netem loss | `kpod_net_tcp_drops_total` on `lossy` only — **none** on the CPU-only pods (tcpdrop attribution) |
+| `mysql` / `mysql-client` | `mysql` CLI, alternating SELECT / INSERT, every 4th statement on a missing table (1146) | client = server counts per `stmt_type`, errors, INSERT `_count` = INSERTs (multi-packet result sets matched) |
+| `mongo` / `mongo-client` | `mongosh`, every 3rd command unknown | client = server counts, `cmd_failure` errors |
+| `kafka` / `kafka-client` | KRaft broker, console producer | client = server Produce counts, **zero** errors (version-aware error offsets) |
 
 On Ubuntu/Debian nodes with `kernel.perf_event_paranoid` > 2 the non-privileged chart cannot attach
 kprobes/tracepoints; the agent logs the fix (`sysctl kernel.perf_event_paranoid=2` or
 `securityContext.privileged=true`).
 
-Known gaps found here and not yet fixed: `tcpdrop` (kfree_skb, softirq) is still attributed to
-the interrupted task; the BPF `*_stats` maps are never written, so `kpod_bpf_map_entries` stays 0.
+`kpod_bpf_map_entries`/`capacity` are read from the kernel (`program`, `map` labels) and checked for
+the `net` program's maps.

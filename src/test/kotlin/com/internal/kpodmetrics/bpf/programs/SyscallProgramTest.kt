@@ -184,20 +184,14 @@ class SyscallProgramTest {
         assertThat(c).contains("bpf_map_update_elem(&syscall_stats")
     }
 
-    @Test
-    fun `preamble contains stats map definition`() {
-        val c = syscallProgram.generateC()
-
-        assertThat(c).contains("DEFINE_STATS_MAP(syscall_stats_map)")
-    }
 
     @Test
     fun `generated C has correct map and program counts`() {
         val c = syscallProgram.generateC()
 
-        // 4 scalar maps + 1 struct map = 5 DSL-defined maps
+        // 4 DSL-defined maps (the old count of 5 included the dead DEFINE_STATS_MAP macro body)
         val mapSections = Regex("""SEC\("\.maps"\)""").findAll(c).count()
-        assertThat(mapSections).isGreaterThanOrEqualTo(5)
+        assertThat(mapSections).isGreaterThanOrEqualTo(4)
 
         // 2 programs
         assertThat(c).contains("SEC(\"raw_tp/sys_enter\")")

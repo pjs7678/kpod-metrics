@@ -69,12 +69,6 @@ private val MONGO_PREAMBLE = """
 
 $COMMON_PREAMBLE
 
-DEFINE_STATS_MAP(mongo_ports)
-DEFINE_STATS_MAP(mongo_events)
-DEFINE_STATS_MAP(mongo_latency)
-DEFINE_STATS_MAP(mongo_inflight)
-DEFINE_STATS_MAP(mongo_errors)
-DEFINE_STATS_MAP(mongo_rcv_stash)
 
 /* MongoDB commands */
 #define MCMD_UNKNOWN   0
@@ -400,6 +394,7 @@ val mongoProgram = ebpf("mongo") {
     val mongoInflight by lruHashMap(MongoInflightKey, MongoInflightVal, maxEntries = 8192)
     val mongoErrors by lruHashMap(MongoErrKey, CounterValue, maxEntries = 10240)
     val mongoRcvStash by lruHashMap(PidTgidKey, MongoRecvStash, maxEntries = 10240)
+    val mongoHdrStash by lruHashMap(SockPtrKey, L7HdrStash, maxEntries = 8192)
     val tracingConfig by array(TracingConfig, maxEntries = 1)
     val spanEvents by ringBuf(maxEntries = 262144) // 256KB
 
@@ -524,7 +519,11 @@ val mongoProgram = ebpf("mongo") {
     // ── kretprobe/tcp_recvmsg ────────────────────────────────────────
     kretprobe("tcp_recvmsg") {
         declareVar("_mongo_recv_exit", raw("""({
-    long ret = (long)PT_REGS_RC(ctx);
+    /* tcp_recvmsg returns int. The upper half of the 64-bit return register is not sign-extended
+       (arm64 and x86-64 both zero it on a 32-bit write), so (long) turned -EAGAIN into
+       +4294967285: every failed recv parsed stale bytes left in the user buffer, e.g. mysqld's
+       last response header, or a keep-alive server's previous request counted again. */
+    int ret = (int)PT_REGS_RC(ctx);
 
     /* Consume the stash before any early return, or a later recv by this thread on a
        non-Mongo socket (no stash written) would pick up this stale one. */
@@ -538,18 +537,45 @@ val mongoProgram = ebpf("mongo") {
     __u32 sock_cookie = (__u32)stash->sock_cookie;
     struct sock *sk = (struct sock *)stash->sock_ptr;
     bpf_map_delete_elem(&mongo_rcv_stash, &sk_key);
-    if (ret < 21 || !iov_base || !sk) return 0;
+    if (ret <= 0 || !iov_base || !sk) return 0;
 
     __u8 buf[MAX_PAYLOAD];
     __builtin_memset(buf, 0, sizeof(buf));
-    __u32 to_read = (__u32)ret;
-    if (to_read > iov_len) to_read = (__u32)iov_len; /* data beyond the first segment is elsewhere */
-    /* Clamp to MAX_PAYLOAD - 1, not MAX_PAYLOAD: the mask below is the verifier's bound, and
-       MAX_PAYLOAD & (MAX_PAYLOAD - 1) == 0, so every payload >= MAX_PAYLOAD (e.g. any real HTTP
-       response header) used to be read as 0 bytes and never parsed. */
-    if (to_read > MAX_PAYLOAD - 1) to_read = MAX_PAYLOAD - 1;
-    to_read &= (MAX_PAYLOAD - 1);  /* provable bound for older verifiers */
-    if (bpf_probe_read_user(buf, to_read, iov_base) < 0) return 0;
+    __u32 avail = (__u32)ret;
+    if (avail > iov_len) avail = (__u32)iov_len; /* data beyond the first segment is elsewhere */
+    __u32 to_read;
+
+    /* Header reassembly (L7_HDR_REASSEMBLY): this peer reads the 16-byte message header in its own
+       recv and the body in the next one (mongod: 16-byte MsgHeader). Parsed one recv at a time, the header alone
+       is too short and the body has no header, so these messages were never seen (no server-side
+       metrics at all) or parsed misaligned. Keep the header per socket and prepend it. */
+    struct sock_ptr_key hk = { .sock_ptr = (__u64)sk };
+    struct l7_hdr_stash *hs = bpf_map_lookup_elem(&mongo_hdr_stash, &hk);
+    if (hs) {
+        __builtin_memcpy(buf, hs->hdr, 16);
+        bpf_map_delete_elem(&mongo_hdr_stash, &hk);
+        __u32 body = avail;
+        if (body > 31) body = 31;
+        body &= 31;  /* provable bound: 16 + 31 < MAX_PAYLOAD */
+        if (body == 0) return 0;
+        if (bpf_probe_read_user(buf + 16, body, iov_base) < 0) return 0;
+        to_read = 16 + body;
+    } else {
+        if (avail == 16) {
+            struct l7_hdr_stash h = {};
+            if (bpf_probe_read_user(h.hdr, 16, iov_base) < 0) return 0;
+            bpf_map_update_elem(&mongo_hdr_stash, &hk, &h, BPF_ANY);
+            return 0;
+        }
+        if (avail < 21) return 0;
+        to_read = avail;
+        /* Clamp to MAX_PAYLOAD - 1, not MAX_PAYLOAD: the mask below is the verifier's bound, and
+           MAX_PAYLOAD & (MAX_PAYLOAD - 1) == 0, so every payload >= MAX_PAYLOAD was read as 0 bytes. */
+        if (to_read > MAX_PAYLOAD - 1) to_read = MAX_PAYLOAD - 1;
+        to_read &= (MAX_PAYLOAD - 1);  /* provable bound for older verifiers */
+        if (bpf_probe_read_user(buf, to_read, iov_base) < 0) return 0;
+    }
+    if (to_read < 21) return 0;
 
     /* Check for inbound MongoDB request */
     __u32 request_id = 0;
