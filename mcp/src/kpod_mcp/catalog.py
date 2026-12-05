@@ -85,6 +85,8 @@ HIST_CAPS_S = {
     "kpod_net_tcp_rtt_seconds": 2**33 / 1e9,  # ~8.6 s
     "kpod_syscall_latency_seconds": 2**35 / 1e9,  # ~34 s
     "kpod_disk_io_latency_seconds": 2**35 / 1e9,  # ~34 s
+    # L7 request latency (Log2Histograms.l7: lastSlot 23, x4 edges from 4 us)
+    **{f"kpod_{p}_request_duration_seconds": 2**34 / 1e9 for p in ("http", "redis", "mysql", "kafka", "mongo")},  # ~17 s
 }
 
 
@@ -234,9 +236,9 @@ SIGNALS: dict[str, Signal] = {
             "ratio", 0.01, "Share of HTTP responses with status 5xx.", "http collector",
         ),
         Signal(
-            "http_latency", "HTTP latency (avg)",
-            _avg("kpod_http_request_duration_seconds"),
-            "seconds", 0.5, "Average HTTP latency (eBPF, request→response).", "http collector",
+            "http_latency", "HTTP latency p99",
+            _p(0.99, "kpod_http_request_duration_seconds"),
+            "seconds", 0.5, "p99 HTTP latency (eBPF, request→response; x4 log2 buckets).", "http collector",
         ),
         Signal(
             "dns_errors", "DNS errors",
@@ -259,9 +261,9 @@ SIGNALS: dict[str, Signal] = {
                     "ratio", 0.01, f"Share of {title} requests that returned an error.", f"{proto} collector",
                 ),
                 Signal(
-                    f"{proto}_latency", f"{title} latency (avg)",
-                    _avg(f"kpod_{proto}_request_duration_seconds"),
-                    "seconds", 0.1, f"Average {title} request latency.", f"{proto} collector",
+                    f"{proto}_latency", f"{title} latency p99",
+                    _p(0.99, f"kpod_{proto}_request_duration_seconds"),
+                    "seconds", 0.1, f"p99 {title} request latency (x4 log2 buckets).", f"{proto} collector",
                 ),
             )
         ],
@@ -331,11 +333,12 @@ METRICS: list[tuple[str, str, str, str]] = [
      "Outbound connections per peer — the service dependency graph."),
     ("kpod_net_tcp_peer_rtt_seconds_{sum,count,max}", "summary", "remote_*", "RTT per peer."),
     ("kpod_http_requests_total", "counter", "method, status_code, direction", "eBPF HTTP/1.x."),
-    ("kpod_http_request_duration_seconds_{sum,count,max}", "summary", "method, direction",
-     "Per-cycle average latency; _sum/_count = mean of averages."),
+    ("kpod_http_request_duration_seconds_{bucket,sum,count}", "histogram", "method, direction, le",
+     "Per-request latency (x4 buckets, 4 us .. 17 s)."),
     ("kpod_{redis,mysql,kafka,mongo}_requests_total", "counter", "command/op labels vary", "L7 request counts."),
     ("kpod_{redis,mysql,kafka,mongo}_errors_total", "counter", "", "L7 error counts."),
-    ("kpod_{redis,mysql,kafka,mongo}_request_duration_seconds_{sum,count,max}", "summary", "", "L7 latency."),
+    ("kpod_{redis,mysql,kafka,mongo}_request_duration_seconds_{bucket,sum,count}", "histogram", "le",
+     "Per-request L7 latency (x4 buckets, 4 us .. 17 s)."),
     ("kpod_dns_requests_total", "counter", "qtype", "DNS queries."),
     ("kpod_dns_errors_total", "counter", "", "DNS error responses."),
     ("kpod_dns_latency_seconds_{sum,count,max}", "summary", "", "DNS latency."),

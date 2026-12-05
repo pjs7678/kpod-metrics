@@ -4,7 +4,6 @@ import com.internal.kpodmetrics.bpf.BpfBridge
 import com.internal.kpodmetrics.bpf.BpfProgramManager
 import com.internal.kpodmetrics.bpf.CgroupResolver
 import com.internal.kpodmetrics.config.ResolvedConfig
-import io.micrometer.core.instrument.DistributionSummary
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Tags
 import org.slf4j.LoggerFactory
@@ -17,7 +16,8 @@ class RedisCollector(
     private val cgroupResolver: CgroupResolver,
     private val registry: MeterRegistry,
     private val config: ResolvedConfig,
-    private val nodeName: String
+    private val nodeName: String,
+    private val histograms: Log2Histograms = Log2Histograms()
 ) {
     private val log = LoggerFactory.getLogger(RedisCollector::class.java)
 
@@ -144,13 +144,6 @@ class RedisCollector(
 
             val podInfo = cgroupResolver.resolve(cgroupId) ?: continue
 
-            val valBuf = ByteBuffer.wrap(valueBytes).order(ByteOrder.LITTLE_ENDIAN)
-            valBuf.position(27 * 8) // Skip histogram slots
-            val count = valBuf.long
-            val sumNs = valBuf.long
-
-            if (count <= 0 || sumNs <= 0) continue
-
             val tags = Tags.of(
                 "namespace", podInfo.namespace,
                 "pod", podInfo.podName,
@@ -159,12 +152,8 @@ class RedisCollector(
                 "command", commandName(command),
                 "direction", directionLabel(direction)
             )
-            val avgLatencySeconds = (sumNs.toDouble() / count.toDouble()) / 1_000_000_000.0
-            DistributionSummary.builder("kpod.redis.request.duration")
-                .tags(tags)
-                .baseUnit("seconds")
-                .register(registry)
-                .record(avgLatencySeconds)
+            // The kernel histogram, not one per-cycle mean: _count = requests, plus real buckets.
+            histograms.observeHistValue(Log2Histograms.REDIS, tags, valueBytes)
         }
     }
 

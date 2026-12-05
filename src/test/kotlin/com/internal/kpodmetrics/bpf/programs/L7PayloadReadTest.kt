@@ -60,4 +60,15 @@ class L7PayloadReadTest {
             )
         }
     }
+
+    @Test
+    fun `L7 latency histograms bucket on ns shifted like the kernel histograms`() {
+        // On raw ns, slot 26 clamped at 2^26 ns = 67 ms: every slower request shared one bucket.
+        for ((name, prog) in programs) {
+            val c = prog.generateC()
+            assertTrue(c.contains("log2l(val_ns >> $HIST_SLOT_SHIFT)"), name)
+            assertFalse(c.contains("log2l(val_ns);"), name)
+        }
+        assertEquals(com.internal.kpodmetrics.collector.Log2Histograms.SLOT_SHIFT, HIST_SLOT_SHIFT)
+    }
 }
