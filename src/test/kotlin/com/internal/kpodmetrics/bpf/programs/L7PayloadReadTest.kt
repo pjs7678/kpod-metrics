@@ -98,6 +98,22 @@ class L7PayloadReadTest {
     }
 
     @Test
+    fun `kafka matches responses by correlation id before trying the request parser`() {
+        // Dogfood (consumer group): responses with correlation_id < 32 parse as Produce requests
+        // (api_key 0, api_version = id) — 62 phantom Produce, JoinGroup MEMBER_ID_REQUIRED lost.
+        val c = kafkaProgram.generateC()
+        // The broker never sends requests; a client never receives them (Fetch continuation reads).
+        assertTrue(c.contains("if (role != KAFKA_ROLE_SERVER && !is_reply && is_kafka_request("), "send path")
+        assertTrue(c.contains("if (role != KAFKA_ROLE_CLIENT && !is_reply && is_kafka_request("), "recv path")
+        assertEquals(2, Regex("""if \(is_reply && is_kafka_response\(""").findAll(c).count())
+        assertTrue(c.contains("pend->direction == DIR_SERVER && kafka_be32(buf + 4) == pend->corr_id"), "send: we owe a reply")
+        assertTrue(c.contains("pend->direction == DIR_CLIENT && kafka_be32(buf + 4) == pend->corr_id"), "recv: we await one")
+        assertTrue(c.contains(".corr_id = kafka_be32(buf + 8),"))
+        assertFalse(Regex("""bpf_map_update_elem\(&kafka_inflight, [^;]*BPF_NOEXIST""").containsMatchIn(c),
+            "a stale entry must not pin the socket")
+    }
+
+    @Test
     fun `mysql statement type skips the query-attributes prefix of modern clients`() {
         val c = mysqlProgram.generateC()
         assertTrue(c.contains("if (buf[5] == 0x00) {") && c.contains("off = 7;"))

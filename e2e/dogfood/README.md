@@ -29,7 +29,8 @@ e2e/dogfood/verify.sh
 | `lossy` | curl to `web` with 10% netem loss | `kpod_net_tcp_drops_total` on `lossy` only — **none** on the CPU-only pods (tcpdrop attribution) |
 | `mysql` / `mysql-client` | `mysql` CLI, alternating SELECT / INSERT, every 4th statement on a missing table (1146) | client = server counts per `stmt_type`, errors, INSERT `_count` = INSERTs (multi-packet result sets matched) |
 | `mongo` / `mongo-client` | `mongosh`, every 3rd command unknown | client = server counts, `cmd_failure` errors |
-| `kafka` / `kafka-client` | KRaft broker, console producer | client = server Produce counts, **zero** errors (version-aware error offsets) |
+| `kafka` / `kafka-client` | KRaft broker, console producer | client = server Produce counts, no errors (version-aware error offsets) |
+| `kafka-consumer` | consumer group, leaves and rejoins every ~60 s | client = server Fetch/Heartbeat/OffsetCommit/JoinGroup, JoinGroup `MEMBER_ID_REQUIRED` (79) on both sides, **no** phantom requests (responses matched by correlation id and socket role) |
 
 On Ubuntu/Debian nodes with `kernel.perf_event_paranoid` > 2 the non-privileged chart cannot attach
 kprobes/tracepoints; the agent logs the fix (`sysctl kernel.perf_event_paranoid=2` or

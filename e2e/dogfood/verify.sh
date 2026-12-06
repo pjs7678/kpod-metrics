@@ -123,11 +123,22 @@ check "Mongo requests on client and server alike ($c vs $s; server was 0)" 'near
 ce=$(psum kpod_mongo_errors_total mongo-client); se=$(psum kpod_mongo_errors_total "mongo-[0-9a-f]+-")
 check "Mongo command failures on both sides ($ce vs $se)" 'near "$ce" "$se"'
 
-echo "== Kafka (4-byte size read first; version-aware error offsets)"
-c=$(psum kpod_kafka_requests_total kafka-client 'api_key="Produce"'); s=$(psum kpod_kafka_requests_total "kafka-[0-9a-f]+-" 'api_key="Produce"')
+echo "== Kafka (4-byte size read first; version-aware error offsets; responses by correlation id)"
+KB="kafka-[0-9a-f]+-"
+c=$(psum kpod_kafka_requests_total kafka-client 'api_key="Produce"'); s=$(psum kpod_kafka_requests_total "$KB" 'api_key="Produce"')
 check "Kafka Produce on client and server alike ($c vs $s; server was 0)" 'near "$c" "$s"'
-ke=$(psum kpod_kafka_errors_total 'kafka'); ka=$(psum kpod_kafka_requests_total 'kafka')
-check "Kafka: no errors on a healthy broker ($ke of $ka; was 100%, error_code=28519)" '[ "$ka" != 0 ] && [ "$ke" = 0 ]'
+for api in Fetch Heartbeat OffsetCommit JoinGroup; do
+  c=$(psum kpod_kafka_requests_total kafka-consumer "api_key=\"$api\""); s=$(psum kpod_kafka_requests_total "$KB" "api_key=\"$api\"")
+  check "Kafka consumer $api on client and server alike ($c vs $s)" 'near "$c" "$s"'
+done
+fc=$(psum kpod_kafka_request_duration_seconds_count kafka-consumer 'api_key="Fetch"'); fr=$(psum kpod_kafka_requests_total kafka-consumer 'api_key="Fetch"')
+check "Kafka Fetch responses matched to requests ($fc of $fr)" 'near "$fc" "$fr"'
+ph=$(psum kpod_kafka_requests_total kafka-consumer 'api_key="Produce"'); pb=$(psum kpod_kafka_requests_total "$KB" 'direction="client"')
+check "no phantom requests: consumer receives none, broker sends none ($ph, $pb; were 6 and 62)" '[ "$ph" = 0 ] && [ "$pb" = 0 ]'
+mc=$(psum kpod_kafka_errors_total kafka-consumer 'error_code="79"'); ms=$(psum kpod_kafka_errors_total "$KB" 'error_code="79"')
+check "JoinGroup MEMBER_ID_REQUIRED (79) seen on both sides ($mc vs $ms; was lost)" '[ "$mc" != 0 ] && [ "$mc" = "$ms" ]'
+ke=$(awk '/^kpod_kafka_errors_total\{/ && /pod="kafka/ && !/error_code="79"/ {s+=$NF} END {print s+0}' "$SCRAPE")
+check "Kafka: no other errors on a healthy broker ($ke; was 100%, error_code=28519)" '[ "$ke" = 0 ]'
 
 echo "== tcpdrop (softirq: was charged to whatever pod was on the CPU)"
 d=$(psum kpod_net_tcp_drops_total lossy)

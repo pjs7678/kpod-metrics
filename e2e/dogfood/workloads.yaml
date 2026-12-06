@@ -397,3 +397,31 @@ spec:
                 /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka.kpod-dogfood.svc:9092 \
                   --topic dogfood --producer-property linger.ms=0 --producer-property acks=1
           resources: { limits: { cpu: 300m, memory: 384Mi } }
+---
+# Consumer group that leaves and rejoins every ~60 s (300 messages at the producer's 5/s), so the
+# whole group protocol is exercised: FindCoordinator, JoinGroup (incl. MEMBER_ID_REQUIRED), SyncGroup,
+# Fetch (long-poll), Heartbeat, OffsetCommit, LeaveGroup.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: kafka-consumer, namespace: kpod-dogfood }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: kafka-consumer } }
+  template:
+    metadata: { labels: { app: kafka-consumer } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: consumer
+          image: apache/kafka:3.9.0
+          env: [{ name: KAFKA_HEAP_OPTS, value: "-Xmx128m" }]
+          command:
+            - sh
+            - -c
+            - |
+              while :; do
+                /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka.kpod-dogfood.svc:9092 \
+                  --topic dogfood --group dogfood-cg --max-messages 300 >/dev/null
+                sleep 2
+              done
+          resources: { limits: { cpu: 300m, memory: 384Mi } }
