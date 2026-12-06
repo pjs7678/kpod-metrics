@@ -18,19 +18,13 @@ import dev.ebpf.dsl.types.BpfScalar
  * Programs:
  *   - tp/sched/sched_wakeup:  records wakeup timestamp per PID
  *   - tp/sched/sched_switch:  counts context switches and computes run-queue latency histogram
- *
- * Note: Stats tracking (STATS_INC/STATS_DEC) in the else branches is omitted from
- * the DSL logic. The DEFINE_STATS_MAP macros are included in the preamble so the
- * stats maps are still created (for compatibility), but are not written to by the
- * generated program body.
  */
 val cpuSchedProgram = ebpf("cpu_sched") {
     license("GPL")
     targetKernel("5.3")
 
     preamble(
-        COMMON_PREAMBLE +
-            "\n\nDEFINE_STATS_MAP(runq_latency)\nDEFINE_STATS_MAP(ctx_switches)"
+        COMMON_PREAMBLE
     )
 
     // ── Maps ────────────────────────────────────────────────────────────

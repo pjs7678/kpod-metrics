@@ -19,9 +19,12 @@ kpod-metrics exports metrics about its own health and performance.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `kpod.bpf.map.entries` | Gauge | `map` | Current entry count in BPF map |
-| `kpod.bpf.map.capacity` | Gauge | `map` | Max entries per map (10240) |
-| `kpod.bpf.map.update.errors.total` | Counter | `map` | BPF map update failures |
+| `kpod.bpf.map.entries` | Gauge | `program`, `map` | Entries in a hash/LRU map, counted at the start of each cycle (before collectors drain), so it is the per-cycle peak |
+| `kpod.bpf.map.capacity` | Gauge | `program`, `map` | The map's kernel `max_entries` |
+
+Arrays, per-CPU arrays and ring buffers have no meaningful entry count and are not exported. Near
+capacity, LRU maps evict the oldest entries (state maps lose in-flight requests/connections) and
+plain hash maps drop new keys; `KpodBpfMapNearCapacity` fires at 80%.
 
 ## Health Endpoint
 

@@ -43,8 +43,8 @@ object KafkaInflightVal : BpfStruct("kafka_inflight_val") {
     val ts by u64()
     val apiKey by u16()
     val direction by u8()
-    val pad1 by u8()
-    val pad2 by u32()
+    val apiVersion by u8()   // request api_version: the response's error_code position depends on it
+    val corrId by u32()      // request correlation_id: a buffer is this request's response only if it echoes it
 }
 
 object KafkaErrKey : BpfStruct("kafka_err_key") {
@@ -69,12 +69,6 @@ private val KAFKA_PREAMBLE = """
 
 $COMMON_PREAMBLE
 
-DEFINE_STATS_MAP(kafka_ports)
-DEFINE_STATS_MAP(kafka_events)
-DEFINE_STATS_MAP(kafka_latency)
-DEFINE_STATS_MAP(kafka_inflight)
-DEFINE_STATS_MAP(kafka_errors)
-DEFINE_STATS_MAP(kafka_rcv_stash)
 
 /* Kafka API keys we track */
 #define KAFKA_PRODUCE          0
@@ -124,7 +118,7 @@ DEFINE_STATS_MAP(kafka_rcv_stash)
  *   - message_size > 0 and reasonable
  */
 
-static __always_inline int is_kafka_request(const __u8 *buf, __u32 len, __u16 *out_api_key)
+static __always_inline int is_kafka_request(const __u8 *buf, __u32 len, __u16 *out_api_key, __u8 *out_api_ver)
 {
     if (len < 12) return 0;
 
@@ -139,9 +133,10 @@ static __always_inline int is_kafka_request(const __u8 *buf, __u32 len, __u16 *o
 
     /* api_version (big-endian int16) */
     __u16 api_ver = ((__u16)buf[6] << 8) | (__u16)buf[7];
-    if (api_ver > 15) return 0; /* sanity check */
+    if (api_ver > 31) return 0; /* sanity check; was 15, which hid Fetch v16/v17 from Kafka 3.x clients */
 
     *out_api_key = api_key;
+    *out_api_ver = (__u8)api_ver;
     return 1;
 }
 
@@ -182,18 +177,56 @@ static __always_inline int is_kafka_response(const __u8 *buf, __u32 len)
     return 1;
 }
 
-/*
- * Extract Kafka error code from response.
- * For Produce/Fetch responses, the error code position varies by API version.
- * For simplicity, check the "top-level" error code at offset 8..9 (present
- * in many response types like Metadata, FindCoordinator, etc.).
- * Returns 0 (NONE) if no error or if we can't parse.
- */
-static __always_inline __u16 extract_kafka_error(const __u8 *buf, __u32 len, __u16 api_key)
+static __always_inline __u32 kafka_be32(const __u8 *b)
 {
-    /* Most responses have error_code at bytes 8-9 (after correlation_id) */
-    if (len < 10) return 0;
-    __u16 err = ((__u16)buf[8] << 8) | (__u16)buf[9];
+    return ((__u32)b[0] << 24) | ((__u32)b[1] << 16) | ((__u32)b[2] << 8) | (__u32)b[3];
+}
+
+/*
+ * Offset of the top-level error_code in a response, or -1 if the response has none at a fixed
+ * position. Body starts after size (4) + correlation_id (4); flexible versions use response
+ * header v1, which adds a tagged-field section (1 byte, 0x00, when empty). ApiVersions always
+ * uses header v0. Produce, Metadata, ListOffsets, OffsetCommit, CreateTopics, ... carry errors
+ * per topic/partition only, which a 64-byte prefix cannot reach reliably: they report none.
+ *
+ * The old code read bytes 8..9 for every response. For Produce that is inside the topic name, so
+ * every produce looked like an error (dogfood: error_code 28519 = "og" from topic "dogfood").
+ */
+static __always_inline int kafka_err_offset(__u16 api_key, __u8 ver)
+{
+    switch (api_key) {
+    case KAFKA_API_VERSIONS:     return 8;                                   /* error first, header v0 */
+    case KAFKA_FETCH:            return ver >= 12 ? 13 : ver >= 7 ? 12 : -1; /* throttle, error (v7+) */
+    case KAFKA_FIND_COORDINATOR: return ver == 0 ? 8 : ver <= 2 ? 12 : ver == 3 ? 13 : -1; /* v4+: per key */
+    case KAFKA_JOIN_GROUP:       return ver <= 1 ? 8 : ver <= 5 ? 12 : 13;   /* throttle v2+, flexible v6+ */
+    case KAFKA_HEARTBEAT:
+    case KAFKA_LEAVE_GROUP:
+    case KAFKA_SYNC_GROUP:       return ver == 0 ? 8 : ver <= 3 ? 12 : 13;   /* throttle v1+, flexible v4+ */
+    default:                     return -1;
+    }
+}
+
+static __always_inline int kafka_flexible(__u16 api_key, __u8 ver)
+{
+    switch (api_key) {
+    case KAFKA_FETCH:            return ver >= 12;
+    case KAFKA_FIND_COORDINATOR: return ver >= 3;
+    case KAFKA_JOIN_GROUP:       return ver >= 6;
+    case KAFKA_HEARTBEAT:
+    case KAFKA_LEAVE_GROUP:
+    case KAFKA_SYNC_GROUP:       return ver >= 4;
+    default:                     return 0;
+    }
+}
+
+/* Returns the top-level error code, or 0 (NONE) when there is none or it cannot be located. */
+static __always_inline __u16 extract_kafka_error(const __u8 *buf, __u32 len, __u16 api_key, __u8 ver)
+{
+    int off = kafka_err_offset(api_key, ver);
+    if (off < 0 || off > MAX_PAYLOAD - 2 || (__u32)off + 2 > len) return 0;
+    /* Non-empty response-header tagged fields would shift the body: don't guess. */
+    if (kafka_flexible(api_key, ver) && buf[8] != 0) return 0;
+    __u16 err = ((__u16)buf[off & (MAX_PAYLOAD - 1)] << 8) | (__u16)buf[(off + 1) & (MAX_PAYLOAD - 1)];
     return err;
 }
 
@@ -268,16 +301,27 @@ static __always_inline void update_hist(void *map, void *key, __u64 val_ns)
     __sync_fetch_and_add(&hist->sum_ns, val_ns);
 }
 
-static __always_inline int check_kafka_port(struct sock *sk)
+#define KAFKA_ROLE_CLIENT 1  /* remote port is a Kafka port: we send requests, receive responses */
+#define KAFKA_ROLE_SERVER 2  /* local port is a Kafka port: we receive requests, send responses */
+
+/* The socket's end of the conversation, or 0 if neither port is a Kafka port. Without it, any
+   buffer was tried as a request first: record bytes in a Fetch response's continuation reads
+   (zeros: api_key 0) became phantom Produce requests "received" by consumers. */
+static __always_inline int kafka_role(struct sock *sk)
 {
     __u16 dport, sport;
     read_sock_addr(sk, &dport, &sport);
     struct kafka_port_key pk = { .port = dport };
-    if (bpf_map_lookup_elem(&kafka_ports, &pk)) return 1;
+    if (bpf_map_lookup_elem(&kafka_ports, &pk)) return KAFKA_ROLE_CLIENT;
     pk.port = sport;
     __builtin_memset(&pk.pad1, 0, sizeof(pk.pad1) + sizeof(pk.pad2));
-    if (bpf_map_lookup_elem(&kafka_ports, &pk)) return 1;
+    if (bpf_map_lookup_elem(&kafka_ports, &pk)) return KAFKA_ROLE_SERVER;
     return 0;
+}
+
+static __always_inline int check_kafka_port(struct sock *sk)
+{
+    return kafka_role(sk) != 0;
 }
 
 static __always_inline void inc_kafka_event(void *map, void *key)
@@ -340,6 +384,7 @@ val kafkaProgram = ebpf("kafka") {
     val kafkaInflight by lruHashMap(KafkaInflightKey, KafkaInflightVal, maxEntries = 8192)
     val kafkaErrors by lruHashMap(KafkaErrKey, CounterValue, maxEntries = 10240)
     val kafkaRcvStash by lruHashMap(PidTgidKey, KafkaRecvStash, maxEntries = 10240)
+    val kafkaHdrStash by lruHashMap(SockPtrKey, L7HdrStash, maxEntries = 8192)
     val tracingConfig by array(TracingConfig, maxEntries = 1)
     val spanEvents by ringBuf(maxEntries = 262144) // 256KB
 
@@ -373,9 +418,18 @@ val kafkaProgram = ebpf("kafka") {
         .sock_cookie = sock_cookie,
     };
 
+    /* A response starts with size + correlation_id; with correlation_id < 32 it also parses as a
+       Produce request (api_key 0, api_version = id), so every new connection's first ~31
+       responses were counted as phantom Produce requests and lost as responses (dogfood: 62
+       Produce "sent" by the broker, JoinGroup MEMBER_ID_REQUIRED never seen). A buffer that echoes
+       the pending request's correlation_id is that request's response. */
+    struct kafka_inflight_val *pend = bpf_map_lookup_elem(&kafka_inflight, &inf_key);
+    int role = kafka_role(sk);
+    int is_reply = pend && pend->direction == DIR_SERVER && kafka_be32(buf + 4) == pend->corr_id;
     /* Check if this is a Kafka request */
     __u16 api_key_raw = 0;
-    if (is_kafka_request(buf, to_read, &api_key_raw)) {
+    __u8 api_ver_raw = 0;
+    if (role != KAFKA_ROLE_SERVER && !is_reply && is_kafka_request(buf, to_read, &api_key_raw, &api_ver_raw)) {
         __u16 api_key = classify_api_key(api_key_raw);
         __u8 direction = DIR_CLIENT;
         struct kafka_event_key ev_key = {
@@ -388,18 +442,23 @@ val kafkaProgram = ebpf("kafka") {
             .ts = bpf_ktime_get_ns(),
             .api_key = api_key,
             .direction = direction,
+            .api_version = api_ver_raw,
+            .corr_id = kafka_be32(buf + 8),
         };
-        bpf_map_update_elem(&kafka_inflight, &inf_key, &inf_val, BPF_NOEXIST);
+        /* BPF_ANY: the latest request wins; an unanswered one can't pin the socket, and a
+           pipelined earlier response fails the correlation check instead of being misattributed. */
+        bpf_map_update_elem(&kafka_inflight, &inf_key, &inf_val, BPF_ANY);
         return 0;
     }
 
     /* Check if this is a Kafka response (we're the broker sending a reply) */
-    if (is_kafka_response(buf, to_read)) {
-        struct kafka_inflight_val *inf = bpf_map_lookup_elem(&kafka_inflight, &inf_key);
+    if (is_reply && is_kafka_response(buf, to_read)) {
+        struct kafka_inflight_val *inf = pend;
         if (!inf) return 0;
 
         __u64 latency_ns = bpf_ktime_get_ns() - inf->ts;
         __u16 req_api_key = inf->api_key;
+        __u8 req_api_ver = inf->api_version;
         __u8 req_dir = inf->direction;
 
         struct kafka_latency_key lat_key = {
@@ -409,7 +468,7 @@ val kafkaProgram = ebpf("kafka") {
         };
         update_hist(&kafka_latency, &lat_key, latency_ns);
 
-        __u16 err_code = extract_kafka_error(buf, to_read, req_api_key);
+        __u16 err_code = extract_kafka_error(buf, to_read, req_api_key, req_api_ver);
         if (err_code != 0) {
             struct kafka_err_key ek = { .cgroup_id = cgroup_id, .err_code = err_code };
             inc_kafka_event(&kafka_errors, &ek);
@@ -462,7 +521,11 @@ val kafkaProgram = ebpf("kafka") {
     // ── kretprobe/tcp_recvmsg ────────────────────────────────────────
     kretprobe("tcp_recvmsg") {
         declareVar("_kafka_recv_exit", raw("""({
-    long ret = (long)PT_REGS_RC(ctx);
+    /* tcp_recvmsg returns int. The upper half of the 64-bit return register is not sign-extended
+       (arm64 and x86-64 both zero it on a 32-bit write), so (long) turned -EAGAIN into
+       +4294967285: every failed recv parsed stale bytes left in the user buffer, e.g. mysqld's
+       last response header, or a keep-alive server's previous request counted again. */
+    int ret = (int)PT_REGS_RC(ctx);
 
     /* Consume the stash before any early return, or a later recv by this thread on a
        non-Kafka socket (no stash written) would pick up this stale one. */
@@ -476,27 +539,63 @@ val kafkaProgram = ebpf("kafka") {
     __u64 sock_cookie = stash->sock_cookie;
     struct sock *sk = (struct sock *)stash->sock_ptr;
     bpf_map_delete_elem(&kafka_rcv_stash, &sk_key);
-    if (ret < 12 || !iov_base || !sk) return 0;
+    if (ret <= 0 || !iov_base || !sk) return 0;
 
     __u8 buf[MAX_PAYLOAD];
     __builtin_memset(buf, 0, sizeof(buf));
-    __u32 to_read = (__u32)ret;
-    if (to_read > iov_len) to_read = (__u32)iov_len; /* data beyond the first segment is elsewhere */
-    /* Clamp to MAX_PAYLOAD - 1, not MAX_PAYLOAD: the mask below is the verifier's bound, and
-       MAX_PAYLOAD & (MAX_PAYLOAD - 1) == 0, so every payload >= MAX_PAYLOAD (e.g. any real HTTP
-       response header) used to be read as 0 bytes and never parsed. */
-    if (to_read > MAX_PAYLOAD - 1) to_read = MAX_PAYLOAD - 1;
-    to_read &= (MAX_PAYLOAD - 1);  /* provable bound for older verifiers */
-    if (bpf_probe_read_user(buf, to_read, iov_base) < 0) return 0;
+    __u32 avail = (__u32)ret;
+    if (avail > iov_len) avail = (__u32)iov_len; /* data beyond the first segment is elsewhere */
+    __u32 to_read;
+
+    /* Header reassembly (L7_HDR_REASSEMBLY): this peer reads the 4-byte message header in its own
+       recv and the body in the next one (Kafka NetworkReceive, broker and Java client: 4-byte size). Parsed one recv at a time, the header alone
+       is too short and the body has no header, so these messages were never seen (no server-side
+       metrics at all) or parsed misaligned. Keep the header per socket and prepend it. */
+    struct sock_ptr_key hk = { .sock_ptr = (__u64)sk };
+    struct l7_hdr_stash *hs = bpf_map_lookup_elem(&kafka_hdr_stash, &hk);
+    if (hs) {
+        __builtin_memcpy(buf, hs->hdr, 4);
+        bpf_map_delete_elem(&kafka_hdr_stash, &hk);
+        __u32 body = avail;
+        if (body > 31) body = 31;
+        body &= 31;  /* provable bound: 4 + 31 < MAX_PAYLOAD */
+        if (body == 0) return 0;
+        if (bpf_probe_read_user(buf + 4, body, iov_base) < 0) return 0;
+        to_read = 4 + body;
+    } else {
+        if (avail == 4) {
+            struct l7_hdr_stash h = {};
+            if (bpf_probe_read_user(h.hdr, 4, iov_base) < 0) return 0;
+            bpf_map_update_elem(&kafka_hdr_stash, &hk, &h, BPF_ANY);
+            return 0;
+        }
+        if (avail < 12) return 0;
+        to_read = avail;
+        /* Clamp to MAX_PAYLOAD - 1, not MAX_PAYLOAD: the mask below is the verifier's bound, and
+           MAX_PAYLOAD & (MAX_PAYLOAD - 1) == 0, so every payload >= MAX_PAYLOAD was read as 0 bytes. */
+        if (to_read > MAX_PAYLOAD - 1) to_read = MAX_PAYLOAD - 1;
+        to_read &= (MAX_PAYLOAD - 1);  /* provable bound for older verifiers */
+        if (bpf_probe_read_user(buf, to_read, iov_base) < 0) return 0;
+    }
+    if (to_read < 12) return 0;
 
     struct kafka_inflight_key inf_key = {
         .cgroup_id = cgroup_id,
         .sock_cookie = sock_cookie,
     };
 
+    /* A response starts with size + correlation_id; with correlation_id < 32 it also parses as a
+       Produce request (api_key 0, api_version = id), so every new connection's first ~31
+       responses were counted as phantom Produce requests and lost as responses (dogfood: 62
+       Produce "sent" by the broker, JoinGroup MEMBER_ID_REQUIRED never seen). A buffer that echoes
+       the pending request's correlation_id is that request's response. */
+    struct kafka_inflight_val *pend = bpf_map_lookup_elem(&kafka_inflight, &inf_key);
+    int role = kafka_role(sk);
+    int is_reply = pend && pend->direction == DIR_CLIENT && kafka_be32(buf + 4) == pend->corr_id;
     /* Check for inbound Kafka request (we're the broker) */
     __u16 api_key_raw = 0;
-    if (is_kafka_request(buf, to_read, &api_key_raw)) {
+    __u8 api_ver_raw = 0;
+    if (role != KAFKA_ROLE_CLIENT && !is_reply && is_kafka_request(buf, to_read, &api_key_raw, &api_ver_raw)) {
         __u16 api_key = classify_api_key(api_key_raw);
         __u8 direction = DIR_SERVER;
         struct kafka_event_key ev_key = {
@@ -509,18 +608,23 @@ val kafkaProgram = ebpf("kafka") {
             .ts = bpf_ktime_get_ns(),
             .api_key = api_key,
             .direction = direction,
+            .api_version = api_ver_raw,
+            .corr_id = kafka_be32(buf + 8),
         };
-        bpf_map_update_elem(&kafka_inflight, &inf_key, &inf_val, BPF_NOEXIST);
+        /* BPF_ANY: the latest request wins; an unanswered one can't pin the socket, and a
+           pipelined earlier response fails the correlation check instead of being misattributed. */
+        bpf_map_update_elem(&kafka_inflight, &inf_key, &inf_val, BPF_ANY);
         return 0;
     }
 
     /* Check for inbound Kafka response (we're the client) */
-    if (is_kafka_response(buf, to_read)) {
-        struct kafka_inflight_val *inf = bpf_map_lookup_elem(&kafka_inflight, &inf_key);
+    if (is_reply && is_kafka_response(buf, to_read)) {
+        struct kafka_inflight_val *inf = pend;
         if (!inf) return 0;
 
         __u64 latency_ns = bpf_ktime_get_ns() - inf->ts;
         __u16 req_api_key = inf->api_key;
+        __u8 req_api_ver = inf->api_version;
         __u8 req_dir = inf->direction;
 
         struct kafka_latency_key lat_key = {
@@ -530,7 +634,7 @@ val kafkaProgram = ebpf("kafka") {
         };
         update_hist(&kafka_latency, &lat_key, latency_ns);
 
-        __u16 err_code = extract_kafka_error(buf, to_read, req_api_key);
+        __u16 err_code = extract_kafka_error(buf, to_read, req_api_key, req_api_ver);
         if (err_code != 0) {
             struct kafka_err_key ek = { .cgroup_id = cgroup_id, .err_code = err_code };
             inc_kafka_event(&kafka_errors, &ek);

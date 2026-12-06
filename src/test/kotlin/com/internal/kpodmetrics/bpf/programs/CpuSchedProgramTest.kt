@@ -95,13 +95,6 @@ class CpuSchedProgramTest {
         assertThat(c).contains("bpf_map_update_elem(&runq_latency")
     }
 
-    @Test
-    fun `preamble contains stats map definitions`() {
-        val c = cpuSchedProgram.generateC()
-
-        assertThat(c).contains("DEFINE_STATS_MAP(runq_latency)")
-        assertThat(c).contains("DEFINE_STATS_MAP(ctx_switches)")
-    }
 
     @Test
     fun `generated C has correct map and program counts`() {

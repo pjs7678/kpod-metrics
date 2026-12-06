@@ -41,19 +41,13 @@ object SyscallStats : BpfStruct("syscall_stats") {
  * Programs:
  *   - raw_tp/sys_enter: checks tracked_syscalls, records timestamp and syscall number
  *   - raw_tp/sys_exit:  computes latency, updates per-syscall stats with histogram
- *
- * Note: Stats tracking (STATS_INC/STATS_DEC) in the else branches is omitted from
- * the DSL logic. The DEFINE_STATS_MAP macros are included in the preamble so the
- * stats maps are still created (for compatibility), but are not written to by the
- * generated program body.
  */
 val syscallProgram = ebpf("syscall") {
     license("GPL")
     targetKernel("5.3")
 
     preamble(
-        COMMON_PREAMBLE +
-            "\n\nDEFINE_STATS_MAP(syscall_stats_map)"
+        COMMON_PREAMBLE
     )
 
     // ── Maps ────────────────────────────────────────────────────────────

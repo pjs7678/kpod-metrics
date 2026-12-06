@@ -139,19 +139,13 @@ static __always_inline __u64 kpod_owner_tcp_probe(void *ctx)
  *   - tp/tcp/tcp_retransmit_skb:    atomicAdd retransmits by 1
  *   - tp/sock/inet_sock_set_state:  if newstate==1 (TCP_ESTABLISHED), atomicAdd connections by 1
  *   - tp/tcp/tcp_probe:             atomicAdd rtt_sum_us and rtt_count; histogram update on rtt_hist
- *
- * Note: Stats tracking (STATS_INC/STATS_DEC) in the else branches is omitted from
- * the DSL logic. The DEFINE_STATS_MAP macros are included in the preamble so the
- * stats maps are still created (for compatibility), but are not written to by the
- * generated program body.
  */
 val netProgram = ebpf("net") {
     license("GPL")
     targetKernel("5.3")
 
     preamble(
-        COMMON_PREAMBLE +
-            "\n\nDEFINE_STATS_MAP(tcp_stats_map)\nDEFINE_STATS_MAP(rtt_hist)"
+        COMMON_PREAMBLE
     )
 
     // ── Maps ────────────────────────────────────────────────────────────

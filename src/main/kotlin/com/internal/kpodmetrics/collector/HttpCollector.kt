@@ -93,16 +93,25 @@ class HttpCollector(
             val valBuf = ByteBuffer.wrap(valueBytes).order(ByteOrder.LITTLE_ENDIAN)
             val count = valBuf.long            // u64 count
 
-            val tags = Tags.of(
+            // The BPF program emits one event per request (status 0, when it is sent/received) and
+            // one per response (its status). Both used to land in kpod_http_requests_total, so
+            // sum(rate(...)) doubled RPS and halved the 5xx ratio. Responses are the requests
+            // total (RED); requests seen go to a separate counter, so started - completed shows
+            // requests that never got an answer.
+            val base = Tags.of(
                 "namespace", podInfo.namespace,
                 "pod", podInfo.podName,
                 "container", podInfo.containerName,
                 "node", nodeName,
                 "method", methodName(method),
-                "status_code", statusCode.toString(),
                 "direction", directionLabel(direction)
             )
-            registry.counter("kpod.http.requests", tags).increment(count.toDouble())
+            if (statusCode == 0) {
+                registry.counter("kpod.http.requests.started", base).increment(count.toDouble())
+            } else {
+                registry.counter("kpod.http.requests", base.and("status_code", statusCode.toString()))
+                    .increment(count.toDouble())
+            }
         }
     }
 

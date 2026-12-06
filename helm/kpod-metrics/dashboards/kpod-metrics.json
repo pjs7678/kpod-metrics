@@ -2416,8 +2416,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(kpod_bpf_map_entries / kpod_bpf_map_capacity) * 100",
-          "legendFormat": "{{map}}",
+          "expr": "max by (program, map) (kpod_bpf_map_entries / kpod_bpf_map_capacity) * 100",
+          "legendFormat": "{{program}}/{{map}}",
           "refId": "A"
         }
       ]
@@ -2474,7 +2474,7 @@
           "sort": "desc"
         }
       },
-      "title": "BPF Map Update Errors",
+      "title": "BPF Map Entries (per-cycle peak)",
       "type": "timeseries",
       "targets": [
         {
@@ -2482,8 +2482,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (map) (rate(kpod_bpf_map_update_errors_total[5m]))",
-          "legendFormat": "{{map}}",
+          "expr": "max by (program, map) (kpod_bpf_map_entries)",
+          "legendFormat": "{{program}}/{{map}}",
           "refId": "A"
         }
       ]

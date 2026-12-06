@@ -73,7 +73,7 @@ curl -s http://localhost:9090/actuator/prometheus | grep kpod_collection_cycle_d
 |-------|-----|
 | Too many pods on node | Reduce `pollInterval` or switch to `minimal` profile |
 | Comprehensive profile enabled | Use `standard` profile unless syscall/IRQ metrics are needed |
-| BPF map iteration slow | Maps auto-evict at 10,240 entries; check `kpod_bpf_map_entries` |
+| BPF map iteration slow | LRU maps evict at `max_entries`; check `kpod_bpf_map_entries / kpod_bpf_map_capacity` per `program`/`map` |
 | CPU throttled | Increase CPU limit in Helm values |
 
 **Per-collector breakdown:**

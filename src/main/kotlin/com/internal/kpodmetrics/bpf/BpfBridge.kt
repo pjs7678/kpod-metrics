@@ -44,6 +44,8 @@ class BpfBridge {
 
     private external fun nativeGetNumPossibleCpus(): Int
 
+    private external fun nativeMapUsage(objPtr: Long): Array<String>?
+
     private external fun nativeMapBatchLookupAndDelete(
         mapFd: Int, keys: ByteArray, values: ByteArray,
         keySize: Int, valueSize: Int, maxBatch: Int
@@ -103,6 +105,18 @@ class BpfBridge {
     }
 
     fun getNumPossibleCpus(): Int = nativeGetNumPossibleCpus()
+
+    data class MapUsage(val name: String, val type: Int, val maxEntries: Long, val entries: Long)
+
+    /**
+     * Every map of a loaded object with its kernel max_entries and, for hash-type maps, the
+     * current number of entries (-1 where an entry count is meaningless: arrays, ring buffers).
+     */
+    fun mapUsage(handle: Long): List<MapUsage> = nativeMapUsage(handleRegistry.resolve(handle)).orEmpty().mapNotNull { line ->
+        val p = line.split('\t')
+        if (p.size != 4) null
+        else MapUsage(p[0], p[1].toIntOrNull() ?: -1, p[2].toLongOrNull() ?: 0, p[3].toLongOrNull() ?: -1)
+    }
 
     /**
      * Lookup a PERCPU_ARRAY element and sum values across all CPUs.

@@ -197,3 +197,231 @@ spec:
                 sleep 0.2
               done | redis-cli -h redis.kpod-dogfood.svc >/dev/null
           resources: { limits: { cpu: 100m, memory: 32Mi } }
+---
+# TCP drops with a known owner: 10% netem loss on this pod's egress drops its own TCP segments
+# at the qdisc (kfree_skb reason QDISC_DROP, skb owned by this pod's socket). Same request mix as
+# `client` so web's 503 share is unchanged. Drops must land here, not on CPU-only pods.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: lossy, namespace: kpod-dogfood }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: lossy } }
+  template:
+    metadata: { labels: { app: lossy } }
+    spec:
+      containers:
+        - name: curl
+          image: alpine:3.20
+          securityContext: { capabilities: { add: ["NET_ADMIN"] } }
+          command:
+            - sh
+            - -c
+            - |
+              until apk add --no-cache curl iproute2-tc >/dev/null 2>&1; do sleep 5; done
+              tc qdisc replace dev eth0 root netem loss 10%
+              i=0
+              while :; do
+                i=$((i+1))
+                if [ $((i % 4)) -eq 0 ]; then p=fail; else p=ok; fi
+                curl -s -o /dev/null -m 10 http://web.kpod-dogfood.svc/$p
+                sleep 0.2
+              done
+          resources: { limits: { cpu: 100m, memory: 64Mi } }
+---
+# MySQL: one persistent client connection, plain TCP (MySQL 8 negotiates TLS by default, which
+# eBPF payload parsing cannot see through). Every 4th statement fails (ERR 1146, no such table).
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mysql, namespace: kpod-dogfood }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: mysql } }
+  template:
+    metadata: { labels: { app: mysql } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: mysql
+          image: mysql:8.4
+          env:
+            - { name: MYSQL_ALLOW_EMPTY_PASSWORD, value: "yes" }
+            - { name: MYSQL_DATABASE, value: d }
+          args: ["--performance-schema=OFF", "--innodb-buffer-pool-size=16M", "--skip-log-bin", "--mysqlx=OFF"]
+          ports: [{ containerPort: 3306 }]
+          resources: { limits: { cpu: 500m, memory: 512Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: mysql, namespace: kpod-dogfood }
+spec:
+  selector: { app: mysql }
+  ports: [{ port: 3306, targetPort: 3306 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mysql-client, namespace: kpod-dogfood }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: mysql-client } }
+  template:
+    metadata: { labels: { app: mysql-client } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: cli
+          image: mysql:8.4
+          command:
+            - sh
+            - -c
+            - |
+              M="mysql -h mysql.kpod-dogfood.svc -uroot --ssl-mode=DISABLED"
+              until $M -e 'CREATE TABLE IF NOT EXISTS d.t (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(64))' 2>/dev/null; do sleep 3; done
+              i=0
+              while :; do
+                i=$((i+1))
+                if [ $((i % 4)) -eq 0 ]; then echo "SELECT * FROM d.nope;"
+                elif [ $((i % 2)) -eq 0 ]; then echo "SELECT COUNT(*) FROM d.t;"
+                else echo "INSERT INTO d.t (v) VALUES ('x');"; fi
+                sleep 0.2
+              done | $M --force d >/dev/null 2>&1
+          resources: { limits: { cpu: 100m, memory: 64Mi } }
+---
+# MongoDB: one mongosh session; every 3rd command is unknown and replies {ok: 0}.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mongo, namespace: kpod-dogfood }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: mongo } }
+  template:
+    metadata: { labels: { app: mongo } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: mongo
+          image: mongo:7.0
+          args: ["--wiredTigerCacheSizeGB", "0.25", "--bind_ip_all"]
+          ports: [{ containerPort: 27017 }]
+          resources: { limits: { cpu: 500m, memory: 512Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: mongo, namespace: kpod-dogfood }
+spec:
+  selector: { app: mongo }
+  ports: [{ port: 27017, targetPort: 27017 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mongo-client, namespace: kpod-dogfood }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: mongo-client } }
+  template:
+    metadata: { labels: { app: mongo-client } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: sh
+          image: mongo:7.0
+          command:
+            - sh
+            - -c
+            - |
+              until mongosh --quiet mongodb://mongo.kpod-dogfood.svc/d --eval 'db.runCommand({ping: 1})' >/dev/null 2>&1; do sleep 3; done
+              exec mongosh --quiet mongodb://mongo.kpod-dogfood.svc/d --eval '
+                for (let i = 1; ; i++) {
+                  if (i % 3 === 0) { try { db.runCommand({kpodNoSuchCommand: 1}) } catch (e) {} }
+                  else if (i % 3 === 1) db.t.insertOne({i: i})
+                  else db.t.findOne({i: i - 1})
+                  sleep(200)
+                }'
+          resources: { limits: { cpu: 200m, memory: 256Mi } }
+---
+# Kafka: single-node KRaft broker + a persistent console producer (Produce + Metadata requests).
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: kafka, namespace: kpod-dogfood }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: kafka } }
+  template:
+    metadata: { labels: { app: kafka } }
+    spec:
+      enableServiceLinks: false   # else KAFKA_PORT=tcp://... is injected and parsed as broker config
+      containers:
+        - name: kafka
+          image: apache/kafka:3.9.0
+          env:
+            - { name: KAFKA_NODE_ID, value: "1" }
+            - { name: KAFKA_PROCESS_ROLES, value: "broker,controller" }
+            - { name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093" }
+            - { name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://kafka.kpod-dogfood.svc:9092" }
+            - { name: KAFKA_CONTROLLER_LISTENER_NAMES, value: CONTROLLER }
+            - { name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT" }
+            - { name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "1@localhost:9093" }
+            - { name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "1" }
+            - { name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, value: "1" }
+            - { name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR, value: "1" }
+            - { name: KAFKA_HEAP_OPTS, value: "-Xmx256m -Xms256m" }
+          ports: [{ containerPort: 9092 }]
+          resources: { limits: { cpu: 500m, memory: 768Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: kafka, namespace: kpod-dogfood }
+spec:
+  selector: { app: kafka }
+  ports: [{ port: 9092, targetPort: 9092 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: kafka-client, namespace: kpod-dogfood }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: kafka-client } }
+  template:
+    metadata: { labels: { app: kafka-client } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: producer
+          image: apache/kafka:3.9.0
+          env: [{ name: KAFKA_HEAP_OPTS, value: "-Xmx128m" }]
+          command:
+            - sh
+            - -c
+            - |
+              while :; do echo "msg-$(date +%s%N)"; sleep 0.2; done |
+                /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka.kpod-dogfood.svc:9092 \
+                  --topic dogfood --producer-property linger.ms=0 --producer-property acks=1
+          resources: { limits: { cpu: 300m, memory: 384Mi } }
+---
+# Consumer group that leaves and rejoins every ~60 s (300 messages at the producer's 5/s), so the
+# whole group protocol is exercised: FindCoordinator, JoinGroup (incl. MEMBER_ID_REQUIRED), SyncGroup,
+# Fetch (long-poll), Heartbeat, OffsetCommit, LeaveGroup.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: kafka-consumer, namespace: kpod-dogfood }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: kafka-consumer } }
+  template:
+    metadata: { labels: { app: kafka-consumer } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: consumer
+          image: apache/kafka:3.9.0
+          env: [{ name: KAFKA_HEAP_OPTS, value: "-Xmx128m" }]
+          command:
+            - sh
+            - -c
+            - |
+              while :; do
+                /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka.kpod-dogfood.svc:9092 \
+                  --topic dogfood --group dogfood-cg --max-messages 300 >/dev/null
+                sleep 2
+              done
+          resources: { limits: { cpu: 300m, memory: 384Mi } }

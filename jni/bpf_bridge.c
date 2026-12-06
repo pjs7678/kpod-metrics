@@ -496,3 +496,58 @@ JNIEXPORT void JNICALL Java_com_internal_kpodmetrics_bpf_BpfBridge_nativeRingBuf
     ring_buffer__free(w->rb);
     free(w);
 }
+
+/*
+ * Occupancy of every map in a loaded object, one "name\ttype\tmax_entries\tcount" line per map.
+ * count is -1 for map types without a meaningful entry count (arrays are always full; ring
+ * buffers, perf arrays, .rodata/.bss have none). Hash maps are counted by walking keys here in C
+ * (one syscall per key, no JNI round trips). BPF-side inc/dec counters cannot do this for LRU
+ * maps: the kernel evicts silently and userspace drains with lookup+delete.
+ */
+JNIEXPORT jobjectArray JNICALL Java_com_internal_kpodmetrics_bpf_BpfBridge_nativeMapUsage(
+    JNIEnv *env, jobject self, jlong objPtr) {
+    (void)self;
+    if (objPtr == 0) {
+        throw_map_exception(env, "Null BPF object pointer");
+        return NULL;
+    }
+    struct bpf_obj_wrapper *wrapper = (struct bpf_obj_wrapper *)(uintptr_t)objPtr;
+    struct bpf_map *map;
+    int n = 0;
+    bpf_object__for_each_map(map, wrapper->obj) n++;
+
+    jclass strCls = (*env)->FindClass(env, "java/lang/String");
+    if (!strCls) return NULL;
+    jobjectArray out = (*env)->NewObjectArray(env, n, strCls, NULL);
+    if (!out) return NULL;
+
+    int i = 0;
+    bpf_object__for_each_map(map, wrapper->obj) {
+        int fd = bpf_map__fd(map);
+        enum bpf_map_type type = bpf_map__type(map);
+        __u32 max = bpf_map__max_entries(map);
+        __u32 ks = bpf_map__key_size(map);
+        long count = -1;
+        if (fd >= 0 && ks > 0 && ks <= 256 &&
+            (type == BPF_MAP_TYPE_HASH || type == BPF_MAP_TYPE_LRU_HASH ||
+             type == BPF_MAP_TYPE_PERCPU_HASH || type == BPF_MAP_TYPE_LRU_PERCPU_HASH)) {
+            unsigned char cur[256], next[256];
+            void *prev = NULL;
+            count = 0;
+            /* Concurrent deletes can restart the walk from the first key; cap at capacity. */
+            while ((__u32)count < max && bpf_map_get_next_key(fd, prev, next) == 0) {
+                memcpy(cur, next, ks);
+                prev = cur;
+                count++;
+            }
+        }
+        char line[256];
+        snprintf(line, sizeof(line), "%s\t%d\t%u\t%ld", bpf_map__name(map), (int)type, max, count);
+        jstring s = (*env)->NewStringUTF(env, line);
+        if (!s) return NULL;
+        (*env)->SetObjectArrayElement(env, out, i++, s);
+        (*env)->DeleteLocalRef(env, s);
+        if (i >= n) break;
+    }
+    return out;
+}

@@ -68,12 +68,6 @@ private val REDIS_PREAMBLE = """
 
 $COMMON_PREAMBLE
 
-DEFINE_STATS_MAP(redis_ports)
-DEFINE_STATS_MAP(redis_events)
-DEFINE_STATS_MAP(redis_latency)
-DEFINE_STATS_MAP(redis_inflight)
-DEFINE_STATS_MAP(redis_errors)
-DEFINE_STATS_MAP(redis_rcv_stash)
 
 /* Redis commands we track individually */
 #define CMD_UNKNOWN  0
@@ -462,7 +456,11 @@ val redisProgram = ebpf("redis") {
     // ── kretprobe/tcp_recvmsg ────────────────────────────────────────
     kretprobe("tcp_recvmsg") {
         declareVar("_redis_recv_exit", raw("""({
-    long ret = (long)PT_REGS_RC(ctx);
+    /* tcp_recvmsg returns int. The upper half of the 64-bit return register is not sign-extended
+       (arm64 and x86-64 both zero it on a 32-bit write), so (long) turned -EAGAIN into
+       +4294967285: every failed recv parsed stale bytes left in the user buffer, e.g. mysqld's
+       last response header, or a keep-alive server's previous request counted again. */
+    int ret = (int)PT_REGS_RC(ctx);
 
     /* Consume the stash before any early return, or a later recv by this thread on a
        non-Redis socket (no stash written) would pick up this stale one. */

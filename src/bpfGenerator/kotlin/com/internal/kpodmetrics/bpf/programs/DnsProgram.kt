@@ -63,13 +63,6 @@ private val DNS_PREAMBLE = """
 
 $COMMON_PREAMBLE
 
-DEFINE_STATS_MAP(dns_ports)
-DEFINE_STATS_MAP(dns_requests)
-DEFINE_STATS_MAP(dns_latency)
-DEFINE_STATS_MAP(dns_errors)
-DEFINE_STATS_MAP(dns_domains)
-DEFINE_STATS_MAP(dns_inflight)
-DEFINE_STATS_MAP(dns_recv_stash)
 
 static __always_inline int read_ptr(void **dst, void *src) {
     return bpf_probe_read_kernel(dst, sizeof(void *), src);

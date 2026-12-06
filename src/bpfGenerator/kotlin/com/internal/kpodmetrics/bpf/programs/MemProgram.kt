@@ -10,17 +10,12 @@ import dev.ebpf.dsl.types.BpfScalar
  * It defines two LRU_HASH maps (oom_kills, major_faults) and two programs:
  *   - tp/oom/mark_victim: counts OOM kills per cgroup
  *   - kprobe/handle_mm_fault: counts major page faults per cgroup
- *
- * Note: Stats tracking (STATS_INC/STATS_DEC) in the else branch is omitted from
- * the DSL logic. The DEFINE_STATS_MAP macros are included in the preamble so the
- * stats maps are still created (for compatibility), but are not written to by
- * the generated program body. Stats tracking can be added later if needed.
  */
 val memProgram = ebpf("mem") {
     license("GPL")
     targetKernel("5.3")
 
-    preamble(COMMON_PREAMBLE + "\n\nDEFINE_STATS_MAP(oom_kills)\nDEFINE_STATS_MAP(major_faults)")
+    preamble(COMMON_PREAMBLE)
 
     val oomKills by lruHashMap(CounterKey, CounterValue, maxEntries = 10240)
     val majorFaults by lruHashMap(CounterKey, CounterValue, maxEntries = 10240)

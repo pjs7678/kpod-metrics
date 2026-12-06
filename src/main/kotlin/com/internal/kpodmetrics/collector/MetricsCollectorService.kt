@@ -249,22 +249,29 @@ class MetricsCollectorService(
             run
         }
 
-        val completed = withTimeoutOrNull(collectionTimeoutMs) {
-            (bpfCollectors + cgroupCollectors).map { (name, collectFn) ->
-                launch {
-                    try {
-                        if (registry != null) {
-                            collectorTimer(name).record(Runnable { collectFn() })
-                        } else {
-                            collectFn()
-                        }
-                        markCollectorRun(name)
-                    } catch (e: Exception) {
-                        log.error("Collector '{}' failed: {}", name, e.message, e)
-                        lastCollectorError[name] = "${Instant.now()} ${e.message}"
-                        if (registry != null) collectorErrorCounter(name).increment()
-                    }
+        fun runCollector(name: String, collectFn: () -> Unit) {
+            try {
+                if (registry != null) {
+                    collectorTimer(name).record(Runnable { collectFn() })
+                } else {
+                    collectFn()
                 }
+                markCollectorRun(name)
+            } catch (e: Exception) {
+                log.error("Collector '{}' failed: {}", name, e.message, e)
+                lastCollectorError[name] = "${Instant.now()} ${e.message}"
+                if (registry != null) collectorErrorCounter(name).increment()
+            }
+        }
+
+        // Map occupancy is read before the other collectors drain their maps, so it reflects a
+        // full interval of accumulation (the per-cycle peak) rather than a random drain phase.
+        val (before, concurrent) = (bpfCollectors + cgroupCollectors).partition { it.first == "bpfMapStats" }
+
+        val completed = withTimeoutOrNull(collectionTimeoutMs) {
+            before.forEach { (name, collectFn) -> runCollector(name, collectFn) }
+            concurrent.map { (name, collectFn) ->
+                launch { runCollector(name, collectFn) }
             }.joinAll()
         }
 
